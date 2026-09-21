@@ -7,6 +7,8 @@ use thiserror::Error;
 #[derive(Clone, Debug)]
 pub struct Config {
     pub host: String,
+    /// Trusted Registry origin; empty disables account/catalogue integration.
+    pub ekza_registry_url: String,
     pub port: u16,
     pub log_level: String,
     /// Browser Origin allowlist. Applied to REST (CORS) and to the Socket.IO
@@ -73,7 +75,26 @@ impl Config {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
+        let ekza_registry_url = env::var("EKZA_REGISTRY_URL")
+            .unwrap_or_default()
+            .trim_end_matches('/')
+            .to_string();
+        if !ekza_registry_url.is_empty() {
+            let url = reqwest::Url::parse(&ekza_registry_url)
+                .map_err(|_| ConfigError::InvalidRegistry)?;
+            if !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || !(url.scheme() == "https"
+                    || (url.scheme() == "http"
+                        && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))))
+            {
+                return Err(ConfigError::InvalidRegistry);
+            }
+        }
         Ok(Self {
+            ekza_registry_url,
             host,
             port,
             log_level,
@@ -108,6 +129,10 @@ impl Config {
 pub enum ConfigError {
     #[error("HOST must not be empty")]
     EmptyHost,
+    #[error(
+        "EKZA_REGISTRY_URL must be HTTPS or loopback HTTP, without credentials/query/fragment"
+    )]
+    InvalidRegistry,
     #[error("invalid PORT value: {0}")]
     InvalidPort(String),
     #[error("CORS_ALLOWED_ORIGINS must not be empty")]

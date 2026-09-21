@@ -7,7 +7,7 @@ chat and per-space room state over Socket.IO (axum + socketioxide).
 
 | Concern | Rule |
 |---|---|
-| Identity | Wallet pubkey, proven by signing a server nonce (`auth`). Guests may look, move and chat. |
+| Identity | Wallet signature (`auth`) and separately consented Ekza account session (`ekza request`). Account-only and guest sessions cannot edit rooms. |
 | Rooms | `join-space` accepts only space ids `1..=Config.total_spaces`, read from the `solana_ekza_space` program. |
 | Edits | `room program update` requires the signer to be the **current NFT holder** of that space, an on-chain **editor** (only while `Space.owner` still equals the holder), or a `MODERATOR_WALLETS` entry. Resolved via RPC, cached `OWNERSHIP_CACHE_SECS`. |
 | Concurrency | Client echoes the `serverRevision` it last saw; mismatch → `rejected: "stale_revision"` with the current state. |
@@ -79,3 +79,34 @@ Back up `$(REMOTE_DATA_DIR)` — it is the only copy of every space's layout.
   payloads are validated after decode. Put the service behind a reverse proxy
   with connection limits.
 - Movement is bounds-checked but not speed-checked (no anti-cheat).
+
+## Ekza catalogue and account integration (local, unreleased)
+
+Set `EKZA_REGISTRY_URL` to a trusted Registry base URL to enable the integration.
+Empty disables it; HTTPS is required except loopback HTTP for isolated tests.
+No browser-provided Registry URL is accepted. Requires Registry migration
+`202609210002_space_sessions.sql` and its session endpoint/Studio consent screen.
+
+`ekza request` takes one object with `op` and an acknowledgement callback. Replies
+are `{ok:true,data}` or `{ok:false,status,error}`. Operations:
+
+- `catalogue`: the complete free Studio catalogue approved for Space's VRM profile.
+- `device`: begins explicit Space sign-in consent in Studio.
+- `poll {deviceCode}`: only the device initiated by this socket.
+- `session {token}`: Registry verifies the sign-in permission and account identity.
+- `library`: requires a verified session, then reads only that account's Space library.
+- `equip {id,revisionId,sha256}`: validates against the server's catalogue and broadcasts
+  the canonical `ekza-v2:<JSON rendition>` reference. Copied references cannot equip.
+- `clear {avatar}`: explicitly returns to the legacy/default avatar path.
+- `logout`: clears this socket's account and equipped avatar. Studio revokes the link itself.
+
+`ekza revoked {kind:"account"|"avatar"}` tells the local client to clear its selection.
+A 60-second refresh checks sessions with bounded concurrency and refreshes releases.
+An unavailable/partial catalogue preserves active avatars; it never means an empty
+list. An expired cache requires a successful read before a new equip. Socket edits
+still use the existing wallet/chain checks. Tokens/account IDs never enter presence.
+
+Build the server and run `node e2e/space-account.mjs` from this repository (requires
+the sibling Core dependencies). It starts isolated local fixtures and verifies two
+clients, reconnect, revocation and outage behavior over the actual Socket.IO layer.
+See `../core/docs/space-account-migration.md` for the coordinated release sequence.

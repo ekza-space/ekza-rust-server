@@ -1,8 +1,9 @@
 //! Socket.IO realtime: presence, chat, movement and per-space room state.
 //!
 //! Trust model
-//! - Identity = wallet pubkey proven by signing a server nonce (`auth`).
-//!   Unauthenticated sockets may look, move and chat; they cannot edit.
+//! - Wallet identity is proven by a server nonce (`auth`). Ekza account identity
+//!   uses separately consented Registry space-session tokens (`ekza request`).
+//!   Guests and account-only sockets may look, move and chat; they cannot edit.
 //! - Room ids are space ids `1..=Config.total_spaces` read from the chain.
 //! - Room state writes require the caller to be the current NFT holder, an
 //!   on-chain editor, or a configured moderator — resolved via RPC and cached.
@@ -10,6 +11,7 @@
 //!   it last saw; a mismatch is rejected with the current state.
 //! - Every applied write is persisted before it is broadcast.
 
+mod ekza;
 mod validate;
 
 use std::collections::HashMap;
@@ -55,6 +57,7 @@ struct ClientsState {
     chain: ChainClient,
     store: RoomStore,
     moderators: Arc<Vec<Pubkey>>,
+    registry: ekza::Registry,
 }
 
 struct ClientRecord {
@@ -70,6 +73,8 @@ struct ClientRecord {
     wallet: Option<Pubkey>,
     nonce: String,
     limits: ClientLimits,
+    ekza: ekza::AccountState,
+    ekza_limits: crate::limits::TokenBucket,
 }
 
 impl ClientRecord {
@@ -85,6 +90,8 @@ impl ClientRecord {
             wallet: None,
             nonce: auth::new_nonce(),
             limits: ClientLimits::default(),
+            ekza: ekza::AccountState::default(),
+            ekza_limits: crate::limits::TokenBucket::new(8, 1.0),
         }
     }
 }
@@ -149,6 +156,7 @@ impl ClientsState {
             chain,
             store,
             moderators: Arc::new(moderators),
+            registry: ekza::Registry::new(String::new()),
         }
     }
 
@@ -207,10 +215,25 @@ impl ClientsState {
             // Never recreate a record after `disconnect` while a delayed event
             // handler is still finishing.
             let entry = guard.get_mut(id)?;
-            entry.info.avatar = truncate(&data.avatar.unwrap_or_default(), MAX_AVATAR_LEN);
-            entry.info.avatar_height_scale = sanitize_avatar_height_scale(data.avatar_height_scale);
-            entry.info.nickname =
-                truncate(data.nickname.unwrap_or_default().trim(), MAX_NICKNAME_LEN);
+            let requested = data.avatar.unwrap_or_default();
+            if let Some(approved) = &entry.ekza.avatar {
+                entry.info.avatar = approved.reference();
+            } else if !requested.starts_with(ekza::PREFIX) {
+                entry.info.avatar = truncate(&requested, MAX_AVATAR_LEN);
+            }
+            entry.info.avatar_height_scale = if entry.ekza.avatar.is_some() {
+                None
+            } else {
+                sanitize_avatar_height_scale(data.avatar_height_scale)
+            };
+            entry.info.nickname = if let Some(session) = &entry.ekza.session {
+                truncate(
+                    session["account"]["username"].as_str().unwrap_or("Guest"),
+                    MAX_NICKNAME_LEN,
+                )
+            } else {
+                truncate(data.nickname.unwrap_or_default().trim(), MAX_NICKNAME_LEN)
+            };
             if update_presence_token {
                 entry.presence_token = presence_token;
             }
@@ -773,11 +796,13 @@ pub async fn build_layer(
         Duration::from_secs(config.ownership_cache_secs),
     );
     let store = RoomStore::open(&config.data_dir).await?;
-    let state = ClientsState::new(chain, store, config.moderators.clone());
+    let mut state = ClientsState::new(chain, store, config.moderators.clone());
+    state.registry = ekza::Registry::new(config.ekza_registry_url.clone());
     let (layer, io) = SocketIo::builder()
         .with_state(state.clone())
         .max_payload(MAX_PAYLOAD_BYTES)
         .build_layer();
+    ekza::start_refresh(io.clone(), state.clone());
     start_motion_loop(io.clone(), state);
     Ok((layer, io))
 }
@@ -801,6 +826,7 @@ async fn on_connect(s: SocketRef, _io: SocketIo, state: State<ClientsState>) {
     );
 
     s.on("auth", on_auth);
+    s.on("ekza request", ekza::on_request);
     s.on("chat message", on_chat_message);
     s.on("set user data", on_set_user_data);
     s.on("move", on_move);
