@@ -434,6 +434,7 @@ impl ClientsState {
         room_id: u32,
         expected_revision: u64,
         mut state: RoomProgramState,
+        writer_version: Option<u8>,
         by: &Pubkey,
     ) -> Result<RoomProgramRecord, (RoomProgramRecord, RoomErrorCode)> {
         // Make sure the room is loaded, then take the write lock for compare-and-set.
@@ -442,6 +443,9 @@ impl ClientsState {
         let entry = guard.get_mut(&room_id).expect("room loaded above");
         if entry.revision != expected_revision {
             return Err((entry.clone(), RoomErrorCode::StaleRevision));
+        }
+        if !validate::supports_room_write(entry.state.version, state.version, writer_version) {
+            return Err((entry.clone(), RoomErrorCode::InvalidState));
         }
         let now = now_millis();
         state.updated_at = now;
@@ -728,6 +732,7 @@ struct RoomProgramUpdatePayload {
     room_id: String,
     state: RoomProgramState,
     server_revision: Option<u64>,
+    writer_version: Option<u8>,
 }
 
 #[derive(Serialize)]
@@ -1361,7 +1366,13 @@ async fn on_room_program_update(
 
     let expected = payload.server_revision.unwrap_or(0);
     match state
-        .apply_room_update(room_id, expected, payload.state, &wallet)
+        .apply_room_update(
+            room_id,
+            expected,
+            payload.state,
+            payload.writer_version,
+            &wallet,
+        )
         .await
     {
         Ok(record) => {

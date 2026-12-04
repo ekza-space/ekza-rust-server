@@ -13,7 +13,15 @@ pub const MAX_FILE_NAME_LEN: usize = 128;
 pub const MAX_ENV_LEN: usize = 64;
 pub const MAX_COORD: f32 = 10_000.0;
 
-pub const ALLOWED_KINDS: &[&str] = &["sphere", "cube", "torus", "cone", "link", "model"];
+pub const ALLOWED_KINDS: &[&str] = &[
+    "sphere",
+    "cube",
+    "torus",
+    "cone",
+    "link",
+    "model",
+    "experience",
+];
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,6 +42,10 @@ pub struct RoomAssetInstance {
     pub model_data_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_url: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -84,8 +96,34 @@ fn allowed_model(url: &str) -> bool {
         && !url.chars().any(char::is_control)
 }
 
+fn allowed_manifest(value: &str) -> bool {
+    if value.len() > MAX_URL_LEN
+        || !(value.starts_with("https://") || value.starts_with("http://"))
+        || value
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(value) else {
+        return false;
+    };
+    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && (url.scheme() == "https" || (url.scheme() == "http" && loopback))
+}
+
+// Legacy clients spread unknown version fields when editing full snapshots.
+// Therefore both the document version and explicit writer support are required.
+pub(super) fn supports_room_write(stored: u8, incoming: u8, writer: Option<u8>) -> bool {
+    incoming >= stored && incoming <= writer.unwrap_or(1)
+}
+
 pub fn validate_room_state(state: &RoomProgramState) -> Result<(), ValidationError> {
-    if state.version != 1 {
+    if !matches!(state.version, 1 | 2) {
         return Err(ValidationError::Version(state.version));
     }
     if state.environment_id.len() > MAX_ENV_LEN {
@@ -94,6 +132,7 @@ pub fn validate_room_state(state: &RoomProgramState) -> Result<(), ValidationErr
     if state.objects.len() > MAX_OBJECTS {
         return Err(ValidationError::TooManyObjects(state.objects.len()));
     }
+    let mut object_ids = std::collections::HashSet::new();
     for (i, o) in state.objects.iter().enumerate() {
         let err = |m| ValidationError::Object(i, m);
         if o.id.is_empty() || o.id.len() > MAX_ID_LEN {
@@ -101,6 +140,30 @@ pub fn validate_room_state(state: &RoomProgramState) -> Result<(), ValidationErr
         }
         if !ALLOWED_KINDS.contains(&o.kind.as_str()) {
             return Err(err("unknown kind"));
+        }
+        if state.version == 2 && !object_ids.insert(&o.id) {
+            return Err(err("duplicate object id"));
+        }
+        if o.kind == "experience" {
+            let valid_release = o.release_id.as_ref().is_some_and(|release| {
+                release.len() == 64
+                    && release
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            });
+            if state.version != 2 || !valid_release {
+                return Err(err(
+                    "experience requires v2 and a lowercase SHA-256 releaseId",
+                ));
+            }
+            if o.manifest_url
+                .as_deref()
+                .is_some_and(|url| !allowed_manifest(url))
+            {
+                return Err(err("invalid community release manifest URL"));
+            }
+        } else if o.release_id.is_some() || o.manifest_url.is_some() {
+            return Err(err("release only applies to an experience"));
         }
         if o.label.len() > MAX_LABEL_LEN {
             return Err(err("label too long"));
@@ -147,6 +210,8 @@ mod tests {
             open_in_new_tab: None,
             model_data_url: None,
             model_file_name: None,
+            release_id: None,
+            manifest_url: None,
         }
     }
 
@@ -194,7 +259,56 @@ mod tests {
             Err(ValidationError::TooManyObjects(_))
         ));
         let mut s = state(vec![]);
-        s.version = 2;
+        s.version = 3;
         assert!(validate_room_state(&s).is_err());
+    }
+
+    #[test]
+    fn immutable_game_placement_requires_v2() {
+        let mut game = obj("experience");
+        game.release_id = Some("01ab".repeat(16));
+        let mut room = state(vec![game]);
+        assert!(validate_room_state(&room).is_err());
+        room.version = 2;
+        assert_eq!(validate_room_state(&room), Ok(()));
+        room.objects[0].manifest_url = Some("https://cdn.example/game/manifest.json".into());
+        assert_eq!(validate_room_state(&room), Ok(()));
+        room.objects[0].manifest_url = Some("http://cdn.example/game/manifest.json".into());
+        assert!(validate_room_state(&room).is_err());
+        room.objects[0].manifest_url = None;
+        room.objects[0].release_id = Some("https://some-game.test/entry.js".into());
+        assert!(validate_room_state(&room).is_err());
+        room.objects[0].release_id = None;
+        assert!(validate_room_state(&room).is_err());
+    }
+
+    #[test]
+    fn requires_web_manifest_without_credentials_or_fragments() {
+        for url in [
+            "https://studio.example/r.json",
+            "http://127.0.0.1:7127/r",
+            "http://[::1]:8080/r",
+        ] {
+            assert!(allowed_manifest(url), "{url}");
+        }
+        for url in [
+            "http://example.test/r",
+            "https://me:pass@cdn.example/r",
+            "https://example.test/r#fragment",
+            "data:application/json,123",
+            "/r",
+            "https://local host/r",
+        ] {
+            assert!(!allowed_manifest(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn prevents_legacy_writers_replacing_an_upgraded_room() {
+        assert!(supports_room_write(1, 1, None));
+        assert!(supports_room_write(1, 2, Some(2)));
+        assert!(supports_room_write(2, 2, Some(2)));
+        assert!(!supports_room_write(2, 2, None));
+        assert!(!supports_room_write(2, 1, Some(2)));
     }
 }
