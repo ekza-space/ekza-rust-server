@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use socketioxide::extract::{SocketRef, State, TryData};
+use socketioxide::extract::{AckSender, SocketRef, State, TryData};
 use socketioxide::socket::Sid;
 use socketioxide::{layer::SocketIoLayer, SocketIo};
 use solana_pubkey::Pubkey;
@@ -664,8 +664,8 @@ enum ChatMessageInput {
     Text(String),
     Object {
         message: String,
-        #[allow(dead_code)]
-        nickname: Option<String>,
+        #[serde(rename = "roomId")]
+        room_id: Option<String>,
     },
 }
 
@@ -756,8 +756,11 @@ struct MovePose {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ChatBroadcast {
     id: String,
+    room_id: String,
+    message_id: String,
     nickname: String,
     message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1048,31 +1051,48 @@ fn emit_room_claim_error(
 async fn on_chat_message(
     s: SocketRef,
     state: State<ClientsState>,
+    ack: AckSender,
     TryData(payload): TryData<ChatMessageInput>,
 ) {
+    use serde_json::json;
     let id = s.id.to_string();
-    let Ok(payload) = payload else { return };
-    // Keep room membership stable from the state read through the broadcast.
-    // A superseding tab therefore observes either this message then `delete`,
-    // or no message at all; never a message from an already-removed ghost.
+    let (text, expected_room) = match payload {
+        Ok(ChatMessageInput::Text(text)) => (text, None),
+        Ok(ChatMessageInput::Object { message, room_id }) => (message, room_id),
+        Err(_) => {
+            let _ = ack.send(&json!({"ok": false, "error": "invalid_message"}));
+            return;
+        }
+    };
+    // Lock membership through the broadcast. Legacy clients omit the expected
+    // room and the ack callback. Their previous broadcast contract still works.
     let _presence_read = state.presence_transition.read().await;
     let Some((info, Some(room_id))) = state.get_with_room(&id).await else {
+        let _ = ack.send(&json!({"ok": false, "error": "wrong_room"}));
         return;
     };
-    if !state.allow(&id, Limit::Chat).await {
+    let room_id_text = room_id.to_string();
+    if expected_room
+        .as_ref()
+        .is_some_and(|room| room != &room_id_text)
+    {
+        let _ = ack.send(&json!({"ok": false, "error": "wrong_room"}));
         return;
     }
-    let message = match payload {
-        ChatMessageInput::Text(message) => message,
-        ChatMessageInput::Object { message, .. } => message,
-    };
-    let message = truncate(message.trim(), MAX_CHAT_LEN);
+    let message = truncate(text.trim(), MAX_CHAT_LEN);
     if message.is_empty() {
+        let _ = ack.send(&json!({"ok": false, "error": "invalid_message"}));
+        return;
+    }
+    if !state.allow(&id, Limit::Chat).await {
+        let _ = ack.send(&json!({"ok": false, "error": "rate_limited"}));
         return;
     }
     tracing::debug!(client_id = %id, len = message.len(), "chat message");
     let payload = ChatBroadcast {
         id,
+        room_id: room_id_text,
+        message_id: format!("{:032x}", rand::random::<u128>()),
         nickname: info.nickname,
         message,
         wallet: info.wallet,
@@ -1083,7 +1103,10 @@ async fn on_chat_message(
         .await
     {
         tracing::warn!(?err, "failed to emit chat message");
+        let _ = ack.send(&json!({"ok": false, "error": "unconfirmed"}));
+        return;
     }
+    let _ = ack.send(&json!({"ok": true, "messageId": payload.message_id}));
 }
 
 async fn on_set_user_data(
