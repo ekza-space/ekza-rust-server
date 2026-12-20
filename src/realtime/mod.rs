@@ -106,6 +106,11 @@ struct RoomProgramRecord {
     updated_at_ms: u64,
 }
 
+enum RoomUpdateError {
+    Unavailable(RoomErrorCode),
+    Rejected(RoomProgramRecord, RoomErrorCode),
+}
+
 #[derive(Clone)]
 struct Motion {
     target: [f32; 3],
@@ -401,13 +406,20 @@ impl ClientsState {
         Ok(id)
     }
 
-    /// Current room record, loading from disk on first access.
-    async fn room_program(&self, room_id: u32) -> RoomProgramRecord {
-        if let Some(rec) = self.room_programs.read().await.get(&room_id) {
-            return rec.clone();
+    /// Only a missing file represents a new room. A failed read must remain
+    /// retryable and must never allow a revision-zero write over existing data.
+    async fn ensure_room_loaded(&self, room_id: u32) -> Result<(), RoomErrorCode> {
+        if self.room_programs.read().await.contains_key(&room_id) {
+            return Ok(());
         }
         let loaded = match self.store.load::<RoomProgramRecord>(room_id).await {
-            Ok(Some(rec)) => rec,
+            Ok(Some(rec)) => {
+                if let Err(err) = validate_room_state(&rec.state) {
+                    tracing::error!(room_id, ?err, "invalid room in store");
+                    return Err(RoomErrorCode::StorageFailed);
+                }
+                rec
+            }
             Ok(None) => RoomProgramRecord {
                 state: RoomProgramState::empty(now_millis()),
                 revision: 0,
@@ -416,16 +428,22 @@ impl ClientsState {
             },
             Err(err) => {
                 tracing::error!(room_id, ?err, "failed to load room from store");
-                RoomProgramRecord {
-                    state: RoomProgramState::empty(now_millis()),
-                    revision: 0,
-                    updated_by: None,
-                    updated_at_ms: 0,
-                }
+                return Err(RoomErrorCode::StorageFailed);
             }
         };
         let mut guard = self.room_programs.write().await;
-        guard.entry(room_id).or_insert(loaded).clone()
+        guard.entry(room_id).or_insert(loaded);
+        Ok(())
+    }
+
+    async fn room_program(&self, room_id: u32) -> Result<RoomProgramRecord, RoomErrorCode> {
+        self.ensure_room_loaded(room_id).await?;
+        self.room_programs
+            .read()
+            .await
+            .get(&room_id)
+            .cloned()
+            .ok_or(RoomErrorCode::StorageFailed)
     }
 
     /// Apply an update if `expected_revision` matches. Persists before returning.
@@ -436,16 +454,25 @@ impl ClientsState {
         mut state: RoomProgramState,
         writer_version: Option<u8>,
         by: &Pubkey,
-    ) -> Result<RoomProgramRecord, (RoomProgramRecord, RoomErrorCode)> {
-        // Make sure the room is loaded, then take the write lock for compare-and-set.
-        let _ = self.room_program(room_id).await;
+    ) -> Result<RoomProgramRecord, RoomUpdateError> {
+        self.ensure_room_loaded(room_id)
+            .await
+            .map_err(RoomUpdateError::Unavailable)?;
         let mut guard = self.room_programs.write().await;
-        let entry = guard.get_mut(&room_id).expect("room loaded above");
+        let entry = guard
+            .get_mut(&room_id)
+            .ok_or(RoomUpdateError::Unavailable(RoomErrorCode::StorageFailed))?;
         if entry.revision != expected_revision {
-            return Err((entry.clone(), RoomErrorCode::StaleRevision));
+            return Err(RoomUpdateError::Rejected(
+                entry.clone(),
+                RoomErrorCode::StaleRevision,
+            ));
         }
         if !validate::supports_room_write(entry.state.version, state.version, writer_version) {
-            return Err((entry.clone(), RoomErrorCode::InvalidState));
+            return Err(RoomUpdateError::Rejected(
+                entry.clone(),
+                RoomErrorCode::InvalidState,
+            ));
         }
         let now = now_millis();
         state.updated_at = now;
@@ -457,7 +484,10 @@ impl ClientsState {
         };
         if let Err(err) = self.store.save(room_id, &next).await {
             tracing::error!(room_id, ?err, "failed to persist room");
-            return Err((entry.clone(), RoomErrorCode::StorageFailed));
+            return Err(RoomUpdateError::Rejected(
+                entry.clone(),
+                RoomErrorCode::StorageFailed,
+            ));
         }
         *entry = next.clone();
         Ok(next)
@@ -1169,6 +1199,11 @@ async fn on_join_space(
             return;
         }
     };
+    // Do not confirm presence or displace another browser until the room is readable.
+    if let Err(code) = state.ensure_room_loaded(room_id).await {
+        emit_room_claim_error(&s, raw, code, claim_id);
+        return;
+    }
     let presence_transition = state.presence_transition.write().await;
     let socket_room = space_room_name(room_id);
     let Some((previous_room, user_data, superseded)) =
@@ -1216,18 +1251,7 @@ async fn on_join_space(
 
     drop(presence_transition);
 
-    let record = state.room_program(room_id).await;
-    let _ = s.emit(
-        "room program state",
-        &RoomProgramBroadcast {
-            room_id: room_id.to_string(),
-            state: record.state,
-            server_revision: record.revision,
-            server_time: now_millis(),
-            source_client_id: None,
-            rejected: None,
-        },
-    );
+    emit_room_snapshot(&s, &state, room_id).await;
 
     let wallet = state.wallet_of(&id).await;
     emit_room_access(&s, &state, room_id, wallet).await;
@@ -1258,6 +1282,27 @@ async fn on_leave_space(
     }
 }
 
+async fn emit_room_snapshot(s: &SocketRef, state: &ClientsState, room_id: u32) {
+    let record = match state.room_program(room_id).await {
+        Ok(record) => record,
+        Err(code) => {
+            emit_room_error(s, room_id, code, None);
+            return;
+        }
+    };
+    let _ = s.emit(
+        "room program state",
+        &RoomProgramBroadcast {
+            room_id: room_id.to_string(),
+            state: record.state,
+            server_revision: record.revision,
+            server_time: now_millis(),
+            source_client_id: None,
+            rejected: None,
+        },
+    );
+}
+
 async fn on_request_room_program(
     s: SocketRef,
     state: State<ClientsState>,
@@ -1285,18 +1330,7 @@ async fn on_request_room_program(
         );
         return;
     }
-    let record = state.room_program(room_id).await;
-    let _ = s.emit(
-        "room program state",
-        &RoomProgramBroadcast {
-            room_id: room_id.to_string(),
-            state: record.state,
-            server_revision: record.revision,
-            server_time: now_millis(),
-            source_client_id: None,
-            rejected: None,
-        },
-    );
+    emit_room_snapshot(&s, &state, room_id).await;
 }
 
 async fn on_room_program_update(
@@ -1392,7 +1426,8 @@ async fn on_room_program_update(
                 tracing::warn!(?err, "failed to emit room program state");
             }
         }
-        Err((current, code)) => {
+        Err(RoomUpdateError::Unavailable(code)) => emit_room_error(&s, room_id, code, None),
+        Err(RoomUpdateError::Rejected(current, code)) => {
             let _ = s.emit(
                 "room program state",
                 &RoomProgramBroadcast {
@@ -1550,6 +1585,71 @@ fn start_motion_loop(io: SocketIo, state: ClientsState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_room_load_cannot_be_cached_or_overwritten_and_can_recover() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RoomStore::open(dir.path()).await.unwrap();
+        let chain = ChainClient::new(
+            "http://127.0.0.1".into(),
+            Pubkey::default(),
+            Duration::from_secs(1),
+        );
+        let state = ClientsState::new(chain, store.clone(), vec![]);
+        let path = dir.path().join("rooms/7.json");
+        let damaged = b"{truncated";
+        tokio::fs::write(&path, damaged).await.unwrap();
+
+        assert_eq!(
+            state.ensure_room_loaded(7).await,
+            Err(RoomErrorCode::StorageFailed)
+        );
+        assert!(matches!(
+            state.room_program(7).await,
+            Err(RoomErrorCode::StorageFailed)
+        ));
+        assert!(matches!(
+            state
+                .apply_room_update(
+                    7,
+                    0,
+                    RoomProgramState::empty(0),
+                    Some(2),
+                    &Pubkey::default()
+                )
+                .await,
+            Err(RoomUpdateError::Unavailable(RoomErrorCode::StorageFailed))
+        ));
+        assert!(!state.room_programs.read().await.contains_key(&7));
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), damaged);
+
+        let mut record = RoomProgramRecord {
+            state: RoomProgramState::empty(123),
+            revision: 42,
+            updated_by: None,
+            updated_at_ms: 123,
+        };
+        record.state.version = 99;
+        store.save(7, &record).await.unwrap();
+        assert_eq!(
+            state.ensure_room_loaded(7).await,
+            Err(RoomErrorCode::StorageFailed)
+        );
+        record.state.version = 2;
+        store.save(7, &record).await.unwrap();
+        assert_eq!(state.room_program(7).await.unwrap().revision, 42);
+
+        // A non-file path produces an I/O error, distinct from a missing room.
+        tokio::fs::create_dir(dir.path().join("rooms/8.json"))
+            .await
+            .unwrap();
+        assert_eq!(
+            state.ensure_room_loaded(8).await,
+            Err(RoomErrorCode::StorageFailed)
+        );
+        assert!(!state.room_programs.read().await.contains_key(&8));
+        assert_eq!(state.room_program(9).await.unwrap().revision, 0);
+    }
 
     #[test]
     fn avatar_height_scale_is_finite_and_clamped() {
