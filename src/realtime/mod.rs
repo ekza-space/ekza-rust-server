@@ -785,6 +785,7 @@ struct RoomProgramUpdatePayload {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RoomProgramBroadcast {
+    max_writer_version: u8,
     room_id: String,
     state: RoomProgramState,
     server_revision: u64,
@@ -1330,6 +1331,7 @@ async fn emit_room_snapshot(s: &SocketRef, state: &ClientsState, room_id: u32) {
     let _ = s.emit(
         "room program state",
         &RoomProgramBroadcast {
+            max_writer_version: validate::MAX_ROOM_VERSION,
             room_id: room_id.to_string(),
             state: record.state,
             server_revision: record.revision,
@@ -1448,6 +1450,7 @@ async fn on_room_program_update(
     {
         Ok(record) => {
             let broadcast = RoomProgramBroadcast {
+                max_writer_version: validate::MAX_ROOM_VERSION,
                 room_id: room_id.to_string(),
                 state: record.state,
                 server_revision: record.revision,
@@ -1468,6 +1471,7 @@ async fn on_room_program_update(
             let _ = s.emit(
                 "room program state",
                 &RoomProgramBroadcast {
+                    max_writer_version: validate::MAX_ROOM_VERSION,
                     room_id: room_id.to_string(),
                     state: current.state,
                     server_revision: current.revision,
