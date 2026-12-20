@@ -577,15 +577,17 @@ impl ClientsState {
             out.push((
                 room_id,
                 MoveBroadcast {
-                    id: id.clone(),
-                    position: rec.info.position.clone(),
-                    rotation: rec.info.rotation,
+                    pose: MovePose {
+                        id: id.clone(),
+                        position: rec.info.position.clone(),
+                        rotation: rec.info.rotation,
+                        server_seq: rec.server_move_seq,
+                        server_time: now_millis(),
+                        client_seq: None,
+                    },
                     avatar: rec.info.avatar.clone(),
                     avatar_height_scale: rec.info.avatar_height_scale,
                     nickname: rec.info.nickname.clone(),
-                    server_seq: rec.server_move_seq,
-                    server_time: now_millis(),
-                    client_seq: None,
                 },
             ));
         }
@@ -614,20 +616,23 @@ enum JoinSpaceInput {
         room_id: String,
         #[serde(rename = "presenceToken")]
         presence_token: Option<String>,
+        #[serde(default, rename = "compactMoves")]
+        compact_moves: bool,
         #[serde(rename = "claimId")]
         claim_id: Option<u64>,
     },
 }
 
 impl JoinSpaceInput {
-    fn into_parts(self) -> (String, Option<String>, Option<u64>) {
+    fn into_parts(self) -> (String, Option<String>, Option<u64>, bool) {
         match self {
-            Self::RoomId(room_id) => (room_id, None, None),
+            Self::RoomId(room_id) => (room_id, None, None, false),
             Self::WithPresence {
                 room_id,
                 presence_token,
                 claim_id,
-            } => (room_id, presence_token, claim_id),
+                compact_moves,
+            } => (room_id, presence_token, claim_id, compact_moves),
         }
     }
 }
@@ -728,13 +733,22 @@ struct PresenceReadyBroadcast {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MoveBroadcast {
-    id: String,
-    position: Vec<f32>,
-    rotation: f32,
+    #[serde(flatten)]
+    pose: MovePose,
     avatar: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     avatar_height_scale: Option<f32>,
     nickname: String,
+}
+
+// Older web clients and agents read appearance on every move. Opted-in
+// receivers already have it from "existing clients" and "new user".
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MovePose {
+    id: String,
+    position: Vec<f32>,
+    rotation: f32,
     server_seq: u64,
     server_time: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1101,7 +1115,12 @@ async fn on_set_user_data(
     }
 }
 
-async fn on_move(s: SocketRef, state: State<ClientsState>, TryData(payload): TryData<MovePayload>) {
+async fn on_move(
+    s: SocketRef,
+    io: SocketIo,
+    state: State<ClientsState>,
+    TryData(payload): TryData<MovePayload>,
+) {
     // Never trust a client-provided `id`; identity is the socket.
     let id = s.id.to_string();
     let Ok(payload) = payload else { return };
@@ -1127,24 +1146,19 @@ async fn on_move(s: SocketRef, state: State<ClientsState>, TryData(payload): Try
         return;
     };
     let payload = MoveBroadcast {
-        id,
-        position: user.position.clone(),
-        rotation,
+        pose: MovePose {
+            id,
+            position: user.position,
+            rotation,
+            server_seq,
+            server_time: now_millis(),
+            client_seq: payload.seq,
+        },
         avatar: user.avatar,
         avatar_height_scale: user.avatar_height_scale,
         nickname: user.nickname,
-        server_seq,
-        server_time: now_millis(),
-        client_seq: payload.seq,
     };
-
-    if let Err(err) = s
-        .within(space_room_name(room_id))
-        .emit("move", &payload)
-        .await
-    {
-        tracing::warn!(?err, "failed to emit move");
-    }
+    emit_movement(&io, Some(&s), room_id, &payload).await;
 }
 
 async fn on_goto(s: SocketRef, state: State<ClientsState>, TryData(payload): TryData<GotoPayload>) {
@@ -1169,7 +1183,7 @@ async fn on_join_space(
 ) {
     let id = s.id.to_string();
     let Ok(payload) = payload else { return };
-    let (raw, presence_token, claim_id) = payload.into_parts();
+    let (raw, presence_token, claim_id, compact_moves) = payload.into_parts();
 
     // Record ordering before the on-chain room validation below. This short
     // transition also prevents the claim generation from changing halfway
@@ -1182,7 +1196,7 @@ async fn on_join_space(
         let previous_room = state.take_current_room(&id).await;
         if let Some(previous_room) = previous_room {
             let previous_socket_room = space_room_name(previous_room);
-            s.leave(previous_socket_room.clone());
+            leave_space_channels(&s, previous_room);
             if let Err(err) = s.to(previous_socket_room).emit("delete", &id).await {
                 tracing::warn!(?err, "failed to emit delete while beginning room claim");
             }
@@ -1216,14 +1230,14 @@ async fn on_join_space(
     // for legacy/re-entrant safety if state is ever populated between phases.
     if let Some(previous_room) = previous_room.filter(|prev| *prev != room_id) {
         let previous_socket_room = space_room_name(previous_room);
-        s.leave(previous_socket_room.clone());
+        leave_space_channels(&s, previous_room);
         if let Err(err) = s.to(previous_socket_room).emit("delete", &id).await {
             tracing::warn!(?err, "failed to emit delete on room switch");
         }
     }
 
     evict_superseded_presences(&io, room_id, superseded).await;
-    s.join(socket_room.clone());
+    s.join([socket_room.clone(), movement_room(room_id, compact_moves)]);
 
     let clients = state.snapshot_room(room_id).await;
     if let Err(err) = s.emit("existing clients", &clients) {
@@ -1276,7 +1290,7 @@ async fn on_leave_space(
         return;
     };
     let socket_room = space_room_name(left_room);
-    s.leave(socket_room.clone());
+    leave_space_channels(&s, left_room);
     if let Err(err) = s.to(socket_room).emit("delete", &id).await {
         tracing::warn!(?err, "failed to emit delete on leave");
     }
@@ -1502,7 +1516,7 @@ async fn evict_superseded_presences(io: &SocketIo, room_id: u32, superseded: Vec
                         room_id: room_id.to_string(),
                     },
                 );
-                socket.leave(socket_room.clone());
+                leave_space_channels(&socket, room_id);
             }
         }
     }
@@ -1548,6 +1562,44 @@ fn space_room_name(room_id: u32) -> String {
     format!("space:{room_id}")
 }
 
+fn movement_room(room_id: u32, compact: bool) -> String {
+    let stream = if compact { "pose" } else { "move" };
+    format!("space:{room_id}:{stream}")
+}
+
+// All membership transitions hold the presence write lock. Leaving must also
+// remove motion subscriptions, including a displaced browser's old socket.
+fn leave_space_channels(socket: &SocketRef, room_id: u32) {
+    socket.leave([
+        space_room_name(room_id),
+        movement_room(room_id, false),
+        movement_room(room_id, true),
+    ]);
+}
+
+async fn emit_movement(
+    io: &SocketIo,
+    sender: Option<&SocketRef>,
+    room_id: u32,
+    packet: &MoveBroadcast,
+) {
+    if let Err(err) = io
+        .within(movement_room(room_id, false))
+        .emit("move", packet)
+        .await
+    {
+        tracing::warn!(?err, "failed to emit legacy move");
+    }
+    let room = movement_room(room_id, true);
+    let recipients = match sender {
+        Some(socket) => socket.to(room),
+        None => io.within(room),
+    };
+    if let Err(err) = recipients.emit("move", &packet.pose).await {
+        tracing::warn!(?err, "failed to emit compact move");
+    }
+}
+
 fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1570,13 +1622,7 @@ fn start_motion_loop(io: SocketIo, state: ClientsState) {
                 continue;
             }
             for (room_id, payload) in updates {
-                if let Err(err) = io
-                    .within(space_room_name(room_id))
-                    .emit("move", &payload)
-                    .await
-                {
-                    tracing::warn!(?err, "failed to emit move (motion loop)");
-                }
+                emit_movement(&io, None, room_id, &payload).await;
             }
         }
     });
@@ -1716,7 +1762,7 @@ mod tests {
     fn join_space_accepts_legacy_and_atomic_presence_payloads() {
         let legacy: JoinSpaceInput =
             serde_json::from_value(serde_json::json!("7")).expect("legacy room id");
-        assert_eq!(legacy.into_parts(), ("7".to_string(), None, None));
+        assert_eq!(legacy.into_parts(), ("7".to_string(), None, None, false));
 
         let modern: JoinSpaceInput = serde_json::from_value(serde_json::json!({
             "roomId": "7",
@@ -1729,8 +1775,18 @@ mod tests {
             (
                 "7".to_string(),
                 Some("01234567-89ab-cdef-0123-456789abcdef".to_string()),
-                Some(42)
+                Some(42),
+                false
             )
+        );
+
+        let compact: JoinSpaceInput = serde_json::from_value(serde_json::json!({
+            "roomId": "7", "claimId": 43, "compactMoves": true
+        }))
+        .unwrap();
+        assert_eq!(
+            compact.into_parts(),
+            ("7".to_string(), None, Some(43), true)
         );
 
         let leave: LeaveSpaceInput = serde_json::from_value(serde_json::json!({
@@ -1739,6 +1795,37 @@ mod tests {
         }))
         .expect("claim-aware leave");
         assert_eq!(leave.into_parts(), ("7".to_string(), Some(43)));
+    }
+
+    #[test]
+    fn compact_moves_preserve_the_pose_and_legacy_fields_stay_flat() {
+        let packet = MoveBroadcast {
+            pose: MovePose {
+                id: "guest".into(),
+                position: vec![1.0, 2.0, 3.0],
+                rotation: 1.5,
+                server_seq: 7,
+                server_time: 42,
+                client_seq: Some(11),
+            },
+            avatar: "witch.glb".into(),
+            avatar_height_scale: Some(1.0),
+            nickname: "Guest".into(),
+        };
+        let pose = serde_json::to_value(&packet.pose).unwrap();
+        assert_eq!(
+            pose,
+            serde_json::json!({
+                "id": "guest", "position": [1.0, 2.0, 3.0], "rotation": 1.5,
+                "serverSeq": 7, "serverTime": 42, "clientSeq": 11
+            })
+        );
+        let mut full = serde_json::to_value(&packet).unwrap();
+        let fields = full.as_object_mut().unwrap();
+        assert_eq!(fields.remove("avatar").unwrap(), "witch.glb");
+        assert_eq!(fields.remove("nickname").unwrap(), "Guest");
+        assert_eq!(fields.remove("avatarHeightScale").unwrap(), 1.0);
+        assert_eq!(full, pose);
     }
 
     #[test]
