@@ -12,9 +12,10 @@
 //! - Every applied write is persisted before it is broadcast.
 
 mod ekza;
+mod guest;
 mod validate;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -58,6 +59,7 @@ struct ClientsState {
     store: RoomStore,
     moderators: Arc<Vec<Pubkey>>,
     registry: ekza::Registry,
+    guest_rooms: Option<Arc<BTreeMap<u32, u64>>>,
 }
 
 struct ClientRecord {
@@ -162,6 +164,7 @@ impl ClientsState {
             store,
             moderators: Arc::new(moderators),
             registry: ekza::Registry::new(String::new()),
+            guest_rooms: None,
         }
     }
 
@@ -214,6 +217,11 @@ impl ClientsState {
         data: UserDataPayload,
     ) -> Option<(ClientInfo, Option<u32>, Vec<String>)> {
         let mut guard = self.inner.write().await;
+        let data = if self.guest_rooms.is_some() {
+            guest::profile(data)
+        } else {
+            data
+        };
         let update_presence_token = data.presence_token.is_some();
         let presence_token = sanitize_presence_token(data.presence_token.as_deref());
         let (info, room_id, presence_token) = {
@@ -392,7 +400,12 @@ impl ClientsState {
     /// Validate a client-supplied room id against on-chain supply.
     async fn parse_room_id(&self, raw: &str) -> Result<u32, RoomErrorCode> {
         let id: u32 = raw.trim().parse().map_err(|_| RoomErrorCode::InvalidRoom)?;
-        if id == 0 {
+        if id == 0
+            || self
+                .guest_rooms
+                .as_ref()
+                .is_some_and(|rooms| !rooms.contains_key(&id) || raw != id.to_string())
+        {
             return Err(RoomErrorCode::InvalidRoom);
         }
         let config = self
@@ -412,7 +425,7 @@ impl ClientsState {
         if self.room_programs.read().await.contains_key(&room_id) {
             return Ok(());
         }
-        let loaded = match self.store.load::<RoomProgramRecord>(room_id).await {
+        let mut loaded = match self.store.load::<RoomProgramRecord>(room_id).await {
             Ok(Some(rec)) => {
                 if let Err(err) = validate_room_state(&rec.state) {
                     tracing::error!(room_id, ?err, "invalid room in store");
@@ -431,6 +444,9 @@ impl ClientsState {
                 return Err(RoomErrorCode::StorageFailed);
             }
         };
+        if let Some(rooms) = &self.guest_rooms {
+            guest::project(&mut loaded, rooms.get(&room_id).copied())?;
+        }
         let mut guard = self.room_programs.write().await;
         guard.entry(room_id).or_insert(loaded);
         Ok(())
@@ -455,6 +471,9 @@ impl ClientsState {
         writer_version: Option<u8>,
         by: &Pubkey,
     ) -> Result<RoomProgramRecord, RoomUpdateError> {
+        if self.guest_rooms.is_some() {
+            return Err(RoomUpdateError::Unavailable(RoomErrorCode::Forbidden));
+        }
         self.ensure_room_loaded(room_id)
             .await
             .map_err(RoomUpdateError::Unavailable)?;
@@ -850,13 +869,19 @@ pub async fn build_layer(
     );
     let store = RoomStore::open(&config.data_dir).await?;
     let mut state = ClientsState::new(chain, store, config.moderators.clone());
-    state.registry = ekza::Registry::new(config.ekza_registry_url.clone());
+    state.guest_rooms = config.guest_rooms.clone().map(Arc::new);
+    if state.guest_rooms.is_none() {
+        state.registry = ekza::Registry::new(config.ekza_registry_url.clone());
+    }
     let (layer, io) = SocketIo::builder()
+        .req_path(config.socket_path())
         .with_state(state.clone())
         .max_payload(MAX_PAYLOAD_BYTES)
         .build_layer();
-    ekza::start_refresh(io.clone(), state.clone());
-    start_motion_loop(io.clone(), state);
+    if state.guest_rooms.is_none() {
+        ekza::start_refresh(io.clone(), state.clone());
+        start_motion_loop(io.clone(), state);
+    }
     Ok((layer, io))
 }
 
@@ -870,24 +895,25 @@ async fn on_connect(s: SocketRef, _io: SocketIo, state: State<ClientsState>) {
     let count = state.len().await;
     tracing::info!(client_id = %id, client_count = count, "client connected");
 
-    let _ = s.emit(
-        "auth nonce",
-        &AuthNonceBroadcast {
-            message: auth::auth_message(&nonce),
-            nonce,
-        },
-    );
-
-    s.on("auth", on_auth);
-    s.on("ekza request", ekza::on_request);
-    s.on("chat message", on_chat_message);
+    if state.guest_rooms.is_none() {
+        let _ = s.emit(
+            "auth nonce",
+            &AuthNonceBroadcast {
+                message: auth::auth_message(&nonce),
+                nonce,
+            },
+        );
+        s.on("auth", on_auth);
+        s.on("ekza request", ekza::on_request);
+        s.on("chat message", on_chat_message);
+        s.on("goto", on_goto);
+        s.on("room program update", on_room_program_update);
+    }
     s.on("set user data", on_set_user_data);
     s.on("move", on_move);
-    s.on("goto", on_goto);
     s.on("join-space", on_join_space);
     s.on("leave-space", on_leave_space);
     s.on("request room program", on_request_room_program);
-    s.on("room program update", on_room_program_update);
     s.on_disconnect(on_disconnect);
 }
 
@@ -1331,7 +1357,11 @@ async fn emit_room_snapshot(s: &SocketRef, state: &ClientsState, room_id: u32) {
     let _ = s.emit(
         "room program state",
         &RoomProgramBroadcast {
-            max_writer_version: validate::MAX_ROOM_VERSION,
+            max_writer_version: if state.guest_rooms.is_some() {
+                0
+            } else {
+                validate::MAX_ROOM_VERSION
+            },
             room_id: room_id.to_string(),
             state: record.state,
             server_revision: record.revision,

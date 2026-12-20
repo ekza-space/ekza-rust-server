@@ -63,6 +63,30 @@ data before allowing authoring. Once v3 rooms exist, keep a v3-capable
 server during a frontend rollback. An older server may refuse these rooms.
 Retain a backup by revision and reconcile newer edits before any restore.
 
+## Isolated guest rehearsal
+
+The default process uses `/socket.io` and the full protocol above. To run
+a **separate** read-only process with a copy of reviewed room files, set
+`EKZA_GUEST_ROOMS` to the same list as Core's `VITE_SPACE_GUEST_ROOMS`.
+For example, `1@0,2@1` admits an empty home and revision 1 of room 2.
+An empty, malformed or ambiguous list stops startup. The normal on-chain
+room number check and the origin allowlist still apply.
+
+This process uses only `/guest/socket.io` for Socket.IO. Only room entry,
+exit, snapshot requests, built-in avatar selection and movement are active.
+There is no wallet challenge, account session, chat, editor or Registry
+refresh. All players appear as Guest. A room missing review or containing
+anything beyond geometric primitives is refused before presence is confirmed.
+Only hex RGB colors are accepted. Snapshot IDs and labels are regenerated,
+optional links and file metadata are removed and `maxWriterVersion` is 0.
+
+Use a dedicated guest static build, origin and data directory. The server
+caches the first acceptable revision in memory. Replace the reviewed files
+and restart the guest process when changing or withdrawing approved content.
+Keep revision numbers unique across restores. The full site stays on its
+own server. This mode restricts the available content and commands, and
+does not authenticate individual testers.
+
 ## Run
 
 ```bash

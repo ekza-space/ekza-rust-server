@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::str::FromStr;
 
@@ -7,6 +8,8 @@ use thiserror::Error;
 #[derive(Clone, Debug)]
 pub struct Config {
     pub host: String,
+    /// When present this process serves only the pinned, read-only guest rooms.
+    pub guest_rooms: Option<BTreeMap<u32, u64>>,
     /// Trusted Registry origin; empty disables account/catalogue integration.
     pub ekza_registry_url: String,
     pub port: u16,
@@ -93,7 +96,13 @@ impl Config {
                 return Err(ConfigError::InvalidRegistry);
             }
         }
+        let guest_rooms = match env::var("EKZA_GUEST_ROOMS") {
+            Ok(raw) => Some(parse_guest_rooms(&raw)?),
+            Err(env::VarError::NotPresent) => None,
+            Err(_) => return Err(ConfigError::InvalidGuestRooms),
+        };
         Ok(Self {
+            guest_rooms,
             ekza_registry_url,
             host,
             port,
@@ -106,6 +115,14 @@ impl Config {
             ownership_cache_secs,
             moderators,
         })
+    }
+
+    pub fn socket_path(&self) -> &'static str {
+        if self.guest_rooms.is_some() {
+            "/guest/socket.io"
+        } else {
+            "/socket.io"
+        }
     }
 
     pub fn bind_addr(&self) -> String {
@@ -129,6 +146,8 @@ impl Config {
 pub enum ConfigError {
     #[error("HOST must not be empty")]
     EmptyHost,
+    #[error("EKZA_GUEST_ROOMS must list unique room@revision pairs including room 1")]
+    InvalidGuestRooms,
     #[error(
         "EKZA_REGISTRY_URL must be HTTPS or loopback HTTP, without credentials/query/fragment"
     )]
@@ -154,4 +173,62 @@ fn parse_origins(raw: &str) -> Result<Vec<String>, ConfigError> {
     }
 
     Ok(origins)
+}
+
+// Match the canonical decimal IDs and safe integer range used in Core.
+// An invalid setting must abort startup instead of enabling the full service.
+fn parse_guest_rooms(raw: &str) -> Result<BTreeMap<u32, u64>, ConfigError> {
+    let mut rooms = BTreeMap::new();
+    for entry in raw.split(',') {
+        let (key, value) = entry
+            .trim()
+            .split_once('@')
+            .ok_or(ConfigError::InvalidGuestRooms)?;
+        let id = key
+            .parse::<u32>()
+            .map_err(|_| ConfigError::InvalidGuestRooms)?;
+        let revision = value
+            .parse::<u64>()
+            .map_err(|_| ConfigError::InvalidGuestRooms)?;
+        if !(1..=9_999_999).contains(&id)
+            || id.to_string() != key
+            || revision.to_string() != value
+            || revision > 9_007_199_254_740_991
+            || rooms.insert(id, revision).is_some()
+        {
+            return Err(ConfigError::InvalidGuestRooms);
+        }
+    }
+    if !rooms.contains_key(&1) {
+        return Err(ConfigError::InvalidGuestRooms);
+    }
+    Ok(rooms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guest_rooms_require_an_unambiguous_home_and_pinned_revisions() {
+        let rooms = parse_guest_rooms("1@0, 2@7,9999999@9007199254740991").unwrap();
+        assert_eq!(rooms.get(&1), Some(&0));
+        assert_eq!(rooms.get(&2), Some(&7));
+        for raw in [
+            "",
+            "2@0",
+            "0@1,1@2",
+            "01@0",
+            "1@00",
+            "1@0,",
+            "1@*",
+            "1@-1",
+            "1@+1",
+            "1@2,1@3",
+            "1@9007199254740992",
+            "1@0,10000000@1",
+        ] {
+            assert!(parse_guest_rooms(raw).is_err(), "{raw}");
+        }
+    }
 }

@@ -57,7 +57,7 @@ where
     }
 
     fn call(&mut self, req: Request<Body>) -> Self::Future {
-        let is_socket = req.uri().path().starts_with("/socket.io");
+        let is_socket = req.uri().path().starts_with(self.config.socket_path());
         let origin = req
             .headers()
             .get(axum::http::header::ORIGIN)
