@@ -18,15 +18,17 @@ pub fn build_app(state: AppState, config: &Config) -> Router {
 
     let mut router = routes::router(state).layer(TraceLayer::new_for_http());
     if config.guest_rooms.is_some() {
-        router = router.nest("/assets", guest_assets(&config.static_dir));
+        for path in ["assets", "avatars/defaults"] {
+            router = router.nest(&format!("/{path}"), guest_assets(&config.static_dir, path));
+        }
     }
     router.fallback_service(static_service)
 }
 
 // Only guest bundles have generated sidecars. Keep navigation, API responses
 // and Socket.IO outside this service. Missing chunks must not return SPA HTML.
-fn guest_assets(root: &str) -> Router {
-    let assets = std::path::Path::new(root).join("assets");
+fn guest_assets(root: &str, relative_path: &str) -> Router {
+    let assets = std::path::Path::new(root).join(relative_path);
     Router::new()
         .fallback_service(ServeDir::new(assets).precompressed_gzip())
         .layer(map_response(|mut response: Response| async move {
@@ -87,7 +89,10 @@ mod tests {
         fs::write(assets.join("plain.js"), "plain").unwrap();
         fs::write(dir.path().join("index.html"), "spa").unwrap();
         let router = Router::new()
-            .nest("/assets", guest_assets(dir.path().to_str().unwrap()))
+            .nest(
+                "/assets",
+                guest_assets(dir.path().to_str().unwrap(), "assets"),
+            )
             .fallback_service(ServeFile::new(dir.path().join("index.html")));
         for (file, accept, expected, zipped) in [
             ("app.js", "gzip", "compressed", true),

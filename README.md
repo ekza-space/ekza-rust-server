@@ -81,8 +81,8 @@ Only hex RGB colors are accepted. Snapshot IDs and labels are regenerated,
 optional links and file metadata are removed and `maxWriterVersion` is 0.
 
 For a guest build, the server negotiates optional gzip files under
-`/assets/` with `Accept-Encoding`. Keep each generated JS and CSS file
-alongside its matching `.gz` file. The original still works on its own.
+`/assets/` and `/avatars/defaults/` with `Accept-Encoding`. Keep the original
+scripts, stylesheets and bundled GLBs alongside their matching `.gz` files. The original still works on its own.
 Missing assets return 404. Invitation and room URLs keep their SPA fallback.
 
 Use a dedicated guest static build, origin and data directory. The server
