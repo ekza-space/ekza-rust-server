@@ -1,5 +1,5 @@
 //! Data exposed by an isolated guest server. Never persist the projection.
-use super::{RoomErrorCode, RoomProgramRecord, UserDataPayload};
+use super::{ClientInfo, RoomErrorCode, RoomProgramRecord, UserDataPayload};
 
 // Keep this in sync with Core's bundled defaultAvatars.ts, without accepting
 // arbitrary URL suffixes, absolute references or account avatar descriptors.
@@ -16,8 +16,20 @@ const AVATARS: &[&str] = &[
     "/avatars/defaults/robert.glb",
 ];
 
+const NAME: &str = "Guest";
+
+// The join handler can run before the first profile update. Existing peers
+// should see a complete anonymous player even if no update ever arrives.
+pub(super) fn initial_info() -> ClientInfo {
+    ClientInfo {
+        nickname: NAME.into(),
+        avatar: AVATARS[0].into(),
+        ..ClientInfo::default()
+    }
+}
+
 pub(super) fn profile(mut data: UserDataPayload) -> UserDataPayload {
-    data.nickname = Some("Guest".into());
+    data.nickname = Some(NAME.into());
     data.avatar_height_scale = None;
     if !data
         .avatar
@@ -104,6 +116,15 @@ mod tests {
         assert_eq!(record.state.objects[0].physics.as_deref(), Some("spawn"));
         assert!(!serde_json::to_string(&record).unwrap().contains("private"));
         super::super::validate_room_state(&record.state).unwrap();
+    }
+
+    #[test]
+    fn a_guest_without_profile_data_is_visible_immediately() {
+        let info = initial_info();
+        assert_eq!(info.nickname, "Guest");
+        assert_eq!(info.avatar, "/avatars/defaults/witch.glb");
+        assert_eq!(info.avatar_height_scale, None);
+        assert_eq!(info.wallet, None);
     }
 
     #[test]

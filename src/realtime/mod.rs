@@ -170,7 +170,13 @@ impl ClientsState {
 
     async fn insert_default(&self, id: String) -> String {
         let mut guard = self.inner.write().await;
-        let rec = guard.entry(id).or_insert_with(ClientRecord::new);
+        let rec = guard.entry(id).or_insert_with(|| {
+            let mut record = ClientRecord::new();
+            if self.guest_rooms.is_some() {
+                record.info = guest::initial_info();
+            }
+            record
+        });
         rec.nonce.clone()
     }
 
