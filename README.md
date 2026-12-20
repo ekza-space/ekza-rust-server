@@ -27,17 +27,41 @@ chat and per-space room state over Socket.IO (axum + socketioxide).
 | `move` | `{ position:[x,y,z], rotation, seq?, sentAt? }` | |
 | `chat message` | `{ message }` or `"text"` | ≤500 chars |
 | `request room program` | `{ roomId }` | Must have joined. |
-| `room program update` | `{ roomId, state, serverRevision }` | Auth + ownership required. |
+| `room program update` | `{ roomId, state, serverRevision, writerVersion? }` | Auth + edit access required. |
 
 Server → client: `auth nonce { nonce, message }`, `auth result { ok, wallet?, error? }`,
 `room access { roomId, canEdit, holder?, isOpen, minted }`,
 `presence superseded { roomId }` when a newer tab takes over the same browser presence,
 `presence ready { roomId, claimId? }` after the matching snapshot is committed,
-`room program state { roomId, state, serverRevision, serverTime, sourceClientId?, rejected? }`,
+`room program state { roomId, state, serverRevision, serverTime, maxWriterVersion, sourceClientId?, rejected? }`,
 `room error { roomId, code, detail? }` with codes
 `invalid_room | chain_unavailable | auth_required | forbidden | stale_revision | invalid_state | rate_limited | storage_failed`,
 plus `existing clients`, `new user`, `move`, `chat message`, `delete`. Presence
 snapshots and `new user`/`move` payloads include `avatarHeightScale` when set.
+
+## Editable levels
+
+The initial snapshot and update broadcasts advertise `maxWriterVersion: 3`.
+Send the full state at the last observed revision. The server requires
+`stored.version <= state.version <= writerVersion`. An omitted writer version
+means 1. A rejected downgrade returns the current snapshot with
+`rejected: "invalid_state"`. Rooms stay at their existing version until an
+editor adds a feature that requires a newer version.
+
+Only v3 cubes can specify `physics`. Omit it for decorations. Use `solid` for
+a fixed box or `spawn` for the single starting platform. Positions are in
+world units within ±256, absolute dimensions range from 0.1 through 80,
+and rotations are XYZ Euler angles in radians. The start must be flat,
+at least 2 units wide and deep, centered within ±36 on X and Z, with
+its top at or above −1.70. Keep clearance over the center for the largest
+player shape. The [validator](src/realtime/validate.rs) checks the rotated
+world bounds. The client simulates movement. These checks do not establish
+authoritative positions or scores.
+
+Roll out the server before clients. Test an upgrade on a copy of the room
+data before allowing authoring. Once v3 rooms exist, keep a v3-capable
+server during a frontend rollback. An older server may refuse these rooms.
+Retain a backup by revision and reconcile newer edits before any restore.
 
 ## Run
 
