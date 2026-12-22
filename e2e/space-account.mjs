@@ -52,6 +52,17 @@ const mock = createServer(async (req,res) => {
     return reply({projectId:'ekza-space',expiresAt:new Date(Date.now()+600000).toISOString(),account});
   }
   if (req.url === '/v1/account/library') return reply({schema:'ekza.account.library.v1',projectId:'ekza-space',items:[avatar]});
+  if (req.url === '/v1/account/space/trails') {
+    if (body.action === 'open') {
+      assert.equal(req.headers.authorization, undefined);
+      return reply({room:1,code:'sky1-'+'A'.repeat(63)});
+    }
+    assert.equal(req.headers.authorization, 'Bearer ' + token);
+    assert.equal(body.accountId,account.id);
+    if (body.action === 'save') return reply({},409);
+    assert.deepEqual(body,{action:'load',accountId:account.id,room:1});
+    return reply({item:null});
+  }
   if (req.url === '/confirm') { res.end('Test fixture: return to Space. Approval is simulated only in this isolated test.'); return; }
   reply({},404);
 });
@@ -102,6 +113,15 @@ try {
     const access=event(player,'room access');player.emit('join-space',{roomId:'1',claimId:2});assert.equal((await access).canEdit,false);
     // A second socket cannot bypass equip by copying the public network descriptor.
     const impostor=await connect(url); await joinRoom(impostor);
+    const trail = (socket,operation) => rpc(socket,{op:'spaceTrail',operation});
+    const load = {action:'load',accountId:account.id,room:1};
+    assert.equal((await trail(impostor,load)).status,401);
+    assert.equal((await trail(impostor,{...load,token})).status,400);
+    assert.equal((await trail(player,{...load,accountId:revisionId})).status,401);
+    assert.deepEqual((await trail(player,load)).data,{item:null});
+    assert.equal((await trail(player,{...load,action:'save',revision:0,code:'sky1-'+'A'.repeat(63)})).status,409);
+    assert.equal((await trail(impostor,{action:'open',shareId:revisionId})).data.room,1);
+    console.log('PASS private trail identity, guest link and revision conflict');
     const forged=event(observer,'new user',v=>v.id===impostor.id);
     impostor.emit('set user data',{nickname:'Copy',avatar:equipped.data.networkAvatar}); assert.equal((await forged).userData.avatar,'');
     // Reconnect requires reauthentication, then restores the exact selected release.

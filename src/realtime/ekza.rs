@@ -37,11 +37,13 @@ impl Avatar {
         )
     }
 }
+type CatalogueCache = Arc<Mutex<Option<(Instant, Vec<Avatar>)>>>;
+
 #[derive(Clone)]
 pub struct Registry {
     base: String,
     http: reqwest::Client,
-    cache: Arc<Mutex<Option<(Instant, Vec<Avatar>)>>>,
+    cache: CatalogueCache,
 }
 #[derive(Debug)]
 pub struct Failure(pub u16, pub &'static str);
@@ -234,11 +236,95 @@ pub struct AccountState {
     pub avatar: Option<Avatar>,
     pub device: Option<String>,
     pub gate: Arc<Mutex<()>>,
+    pub trail_gate: Arc<Mutex<()>>,
 }
+
+// Never forward arbitrary paths, headers, or a browser-supplied credential.
+// Registry checks the active link and actual owner in the save transaction.
+#[derive(Deserialize, Serialize)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum TrailOperation {
+    Open {
+        share_id: String,
+    },
+    Load {
+        account_id: String,
+        room: u32,
+    },
+    List {
+        account_id: String,
+    },
+    Save {
+        account_id: String,
+        room: u32,
+        revision: u32,
+        code: String,
+    },
+    Publish {
+        account_id: String,
+        room: u32,
+        revision: u32,
+    },
+    Unpublish {
+        account_id: String,
+        room: u32,
+        revision: u32,
+    },
+}
+
+async fn trail(state: &ClientsState, id: &str, operation: TrailOperation) -> Result<Value> {
+    let data =
+        serde_json::to_value(&operation).map_err(|_| Failure(400, "Invalid trail request."))?;
+    if data["room"]
+        .as_u64()
+        .is_some_and(|r| !(1..=9_999_999).contains(&r))
+        || data["code"]
+            .as_str()
+            .is_some_and(|s| s.len() != 68 || !s.starts_with("sky1-"))
+    {
+        return Err(Failure(422, "Invalid trail data."));
+    }
+    let endpoint = "/v1/account/space/trails";
+    if let TrailOperation::Open { share_id } = operation {
+        if !uuid(&share_id) {
+            return Err(Failure(422, "Invalid trail link."));
+        }
+        return state.registry.request(endpoint, Some(data), None).await;
+    }
+    let token = {
+        let clients = state.inner.read().await;
+        let rec = clients.get(id).ok_or(Failure(410, "Disconnected."))?;
+        if rec.ekza.session.as_ref().map(|s| &s["account"]["id"]) != Some(&data["accountId"]) {
+            return Err(Failure(401, "Connect the same Ekza account again."));
+        }
+        rec.ekza
+            .token
+            .clone()
+            .ok_or(Failure(401, "Connect your Ekza account."))?
+    };
+    let response = state
+        .registry
+        .request(endpoint, Some(data), Some(&token))
+        .await;
+    let clients = state.inner.read().await;
+    if clients.get(id).and_then(|c| c.ekza.token.as_ref()) != Some(&token) {
+        return Err(Failure(401, "The active account changed."));
+    }
+    response
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum Request {
     Catalogue,
+    SpaceTrail {
+        operation: TrailOperation,
+    },
     Device,
     Poll {
         #[serde(rename = "deviceCode")]
@@ -278,7 +364,11 @@ pub async fn on_request(
                 .send(&json!({"ok":false,"status":429,"error":"Please wait before trying again."}));
             return;
         }
-        rec.ekza.gate.clone()
+        if matches!(payload, Ok(Request::SpaceTrail { .. })) {
+            rec.ekza.trail_gate.clone()
+        } else {
+            rec.ekza.gate.clone()
+        }
     };
     let Ok(request) = payload else {
         let _ = ack.send(&json!({"ok":false,"status":400,"error":"Invalid Ekza request."}));
@@ -310,6 +400,7 @@ pub async fn on_request(
 async fn execute(state: &ClientsState, id: &str, req: Request) -> Result<Value> {
     let registry = &state.registry;
     match req {
+        Request::SpaceTrail { operation } => trail(state, id, operation).await,
         Request::Catalogue => Ok(json!({"items":registry.catalogue(false).await?})),
         Request::Device => {
             let v = registry
@@ -330,12 +421,12 @@ async fn execute(state: &ClientsState, id: &str, req: Request) -> Result<Value> 
             Ok(v)
         }
         Request::Poll { device_code } => {
-            if !state
+            if state
                 .inner
                 .read()
                 .await
                 .get(id)
-                .is_some_and(|r| r.ekza.device.as_deref() == Some(&device_code))
+                .is_none_or(|r| r.ekza.device.as_deref() != Some(&device_code))
             {
                 return Err(Failure(410, "Start a new connection."));
             }

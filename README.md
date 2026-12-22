@@ -133,7 +133,7 @@ Back up `$(REMOTE_DATA_DIR)` — it is the only copy of every space's layout.
   with connection limits.
 - Movement is bounds-checked but not speed-checked (no anti-cheat).
 
-## Ekza catalogue and account integration (local, unreleased)
+## Ekza catalogue and account integration
 
 Set `EKZA_REGISTRY_URL` to a trusted Registry base URL to enable the integration.
 Empty disables it; HTTPS is required except loopback HTTP for isolated tests.
@@ -148,6 +148,11 @@ are `{ok:true,data}` or `{ok:false,status,error}`. Operations:
 - `poll {deviceCode}`: only the device initiated by this socket.
 - `session {token}`: Registry verifies the sign-in permission and account identity.
 - `library`: requires a verified session, then reads only that account's Space library.
+- `spaceTrail {operation}` calls Registry's `POST /v1/account/space/trails`.
+  A guest can only open a published snapshot by its share ID. List, load,
+  save, publish and unpublish require the current socket account and a
+  valid Space session. Writes carry the last observed revision. On 409
+  the client must read again before asking the player which draft to keep.
 - `equip {id,revisionId,sha256}`: validates against the server's catalogue and broadcasts
   the canonical `ekza-v2:<JSON rendition>` reference. Copied references cannot equip.
 - `clear {avatar}`: explicitly returns to the legacy/default avatar path.
@@ -158,6 +163,10 @@ A 60-second refresh checks sessions with bounded concurrency and refreshes relea
 An unavailable/partial catalogue preserves active avatars; it never means an empty
 list. An expired cache requires a successful read before a new equip. Socket edits
 still use the existing wallet/chain checks. Tokens/account IDs never enter presence.
+
+Apply Registry migration `202612220001_space_trails.sql` and deploy its
+account route before enabling cloud saves. Preserve `EKZA_REGISTRY_URL`
+and the persistent `DATA_DIR` mount across server replacements.
 
 Build the server and run `node e2e/space-account.mjs` from this repository (requires
 the sibling Core dependencies). It starts isolated local fixtures and verifies two

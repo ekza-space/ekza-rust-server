@@ -1,13 +1,11 @@
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Services {
     pub echo: EchoService,
 }
 
 impl Services {
     pub fn new() -> Self {
-        Self {
-            echo: EchoService::default(),
-        }
+        Self::default()
     }
 }
 
