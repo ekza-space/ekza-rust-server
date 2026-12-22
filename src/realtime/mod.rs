@@ -78,6 +78,7 @@ struct ClientRecord {
     limits: ClientLimits,
     ekza: ekza::AccountState,
     ekza_limits: crate::limits::TokenBucket,
+    wardrobe_limits: crate::limits::TokenBucket,
 }
 
 impl ClientRecord {
@@ -95,6 +96,7 @@ impl ClientRecord {
             limits: ClientLimits::default(),
             ekza: ekza::AccountState::default(),
             ekza_limits: crate::limits::TokenBucket::new(8, 1.0),
+            wardrobe_limits: crate::limits::TokenBucket::new(3, 1.0),
         }
     }
 }
@@ -150,7 +152,6 @@ enum Limit {
     Chat,
     Moves,
     RoomUpdates,
-    UserData,
     Auth,
     Joins,
 }
@@ -190,7 +191,6 @@ impl ClientsState {
             Limit::Chat => &mut rec.limits.chat,
             Limit::Moves => &mut rec.limits.moves,
             Limit::RoomUpdates => &mut rec.limits.room_updates,
-            Limit::UserData => &mut rec.limits.user_data,
             Limit::Auth => &mut rec.limits.auth,
             Limit::Joins => &mut rec.limits.joins,
         };
@@ -1188,7 +1188,24 @@ async fn on_set_user_data(
 ) {
     let id = s.id.to_string();
     let Ok(payload) = payload else { return };
-    if !state.allow(&id, Limit::UserData).await {
+    let budget = {
+        let mut clients = state.inner.write().await;
+        let Some(rec) = clients.get_mut(&id) else {
+            return;
+        };
+        // Session, equip and clear already publish authoritative profiles.
+        // Don't spend the next change on an identical echo from the renderer.
+        if payload.nickname.as_deref() == Some(rec.info.nickname.as_str())
+            && payload.avatar.as_deref() == Some(rec.info.avatar.as_str())
+            && payload.avatar_height_scale == rec.info.avatar_height_scale
+            && payload.presence_token == rec.presence_token
+        {
+            return;
+        }
+        rec.limits.user_data.take_or_retry_ms()
+    };
+    if let Err(delay) = budget {
+        let _ = s.emit("profile deferred", &delay);
         return;
     }
     let _presence_transition = state.presence_transition.write().await;

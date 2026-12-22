@@ -21,9 +21,9 @@ chat and per-space room state over Socket.IO (axum + socketioxide).
 | Event | Payload | Notes |
 |---|---|---|
 | `auth` | `{ pubkey, signature }` base58 | Sign the `message` from `auth nonce` with `signMessage`. |
-| `join-space` | `"<spaceId>"` or `{ roomId, presenceToken?, claimId? }` | Object form atomically claims browser presence; monotonic `claimId` rejects stale navigation; replies `existing clients`, `presence ready`, `room program state`, `room access`. |
+| `join-space` | `"<spaceId>"` or `{ roomId, presenceToken?, claimId? }` | Object form atomically claims a presence. A monotonic `claimId` rejects stale navigation. Replies include `existing clients`, `presence ready`, `room program state`, `room access`. |
 | `leave-space` | `"<spaceId>"` or `{ roomId, claimId? }` | A newer claim-aware leave also cancels an in-flight join. |
-| `set user data` | `{ nickname, avatar, avatarHeightScale?, presenceToken? }` | ≤32 / ≤512 chars; finite height scale is clamped to `0.5..=2`; the private random browser token collapses duplicate tabs in one room and is never broadcast |
+| `set user data` | `{ nickname, avatar, avatarHeightScale?, presenceToken? }` | ≤32 / ≤512 chars. Full Space sends a private per-tab token for reconnects. Guests may wear only bundled paths. Other choices and height overrides require a Hub session. |
 | `move` | `{ position:[x,y,z], rotation, seq?, sentAt? }` | |
 | `chat message` | `{ message }` or `"text"` | ≤500 chars |
 | `request room program` | `{ roomId }` | Must have joined. |
@@ -31,8 +31,9 @@ chat and per-space room state over Socket.IO (axum + socketioxide).
 
 Server → client: `auth nonce { nonce, message }`, `auth result { ok, wallet?, error? }`,
 `room access { roomId, canEdit, holder?, isOpen, minted }`,
-`presence superseded { roomId }` when a newer tab takes over the same browser presence,
+`presence superseded { roomId }` when a newer connection reclaims the same token in that room,
 `presence ready { roomId, claimId? }` after the matching snapshot is committed,
+`profile deferred` with a delay in milliseconds to retry the latest appearance if rate limited,
 `room program state { roomId, state, serverRevision, serverTime, maxWriterVersion, sourceClientId?, rejected? }`,
 `room error { roomId, code, detail? }` with codes
 `invalid_room | chain_unavailable | auth_required | forbidden | stale_revision | invalid_state | rate_limited | storage_failed`,
@@ -144,7 +145,7 @@ No browser-provided Registry URL is accepted. Requires Registry migration
 are `{ok:true,data}` or `{ok:false,status,error}`. Operations:
 
 - `catalogue`: the complete free Studio catalogue approved for Space's VRM profile.
-- `device`: begins explicit Space sign-in consent in Studio.
+- `device` begins explicit Space sign-in consent in Ekza Hub. Email and password stay on Hub.
 - `poll {deviceCode}`: only the device initiated by this socket.
 - `session {token}`: Registry verifies the sign-in permission and account identity.
 - `library`: requires a verified session, then reads only that account's Space library.
@@ -157,9 +158,12 @@ are `{ok:true,data}` or `{ok:false,status,error}`. Operations:
   Orbit Isles under `/v1/account/space/worlds`. Its room is a personal slot
   from 1 through 3. Apply Registry migration `202612220002_orbit_isles.sql`
   first. Shared room permissions and poses remain independent.
-- `equip {id,revisionId,sha256}`: validates against the server's catalogue and broadcasts
+- `spaceWardrobe {operation}` loads or saves one private catalogue ID through
+  Registry's `POST /v1/account/space/wardrobe` for the verified account.
+  Apply `202612220003_space_wardrobe.sql` first. A saved ID grants no access.
+- `equip {id,revisionId,sha256}` requires a Space session and validates against the server's catalogue and broadcasts
   the canonical `ekza-v2:<JSON rendition>` reference. Copied references cannot equip.
-- `clear {avatar}`: explicitly returns to the legacy/default avatar path.
+- `clear {avatar}` removes an approved appearance. Guests can select only a bundled path.
 - `logout`: clears this socket's account and equipped avatar. Studio revokes the link itself.
 
 `ekza revoked {kind:"account"|"avatar"}` tells the local client to clear its selection.

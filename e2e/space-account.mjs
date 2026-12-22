@@ -29,7 +29,7 @@ const token = 'space-session-token-'.repeat(4);
 const id = 'ekza:avatar:11111111-1111-4111-8111-111111111111';
 const revisionId = '22222222-2222-4222-8222-222222222222';
 const account = {id:'33333333-3333-4333-8333-333333333333',username:'SpacePlayer'};
-let avatar;
+let avatar, savedAvatar = null;
 const mock = createServer(async (req,res) => {
   res.setHeader('Access-Control-Allow-Origin','*');
   let raw=''; for await (const chunk of req) raw += chunk;
@@ -52,6 +52,12 @@ const mock = createServer(async (req,res) => {
     return reply({projectId:'ekza-space',expiresAt:new Date(Date.now()+600000).toISOString(),account});
   }
   if (req.url === '/v1/account/library') return reply({schema:'ekza.account.library.v1',projectId:'ekza-space',items:[avatar]});
+  if (req.url === '/v1/account/space/wardrobe') {
+    assert.equal(req.headers.authorization,'Bearer '+token);
+    assert.equal(body.accountId,account.id);
+    if (body.action === 'save') savedAvatar = body.avatar;
+    return reply({avatar:savedAvatar});
+  }
   if (req.url === '/v1/account/space/worlds') {
     if (body.action === 'open') assert.equal(req.headers.authorization, undefined);
     else assert.equal(req.headers.authorization, 'Bearer ' + token);
@@ -109,7 +115,8 @@ try {
     assert.equal((await rpc(observer,{op:'equip',id,revisionId,sha256:sha})).status,401);
     assert.equal((await rpc(observer,{op:'clear',avatar:external})).status,401);
     const guestLook = async avatar => {
-      const packet = event(player,'new user',v=>v.id===observer.id);
+      // An earlier rejected clear may still be in flight on the other socket.
+      const packet = event(player,'new user',v=>v.id===observer.id && v.userData.nickname==='Guest 1010');
       observer.emit('set user data',{nickname:'Guest 1010',avatar,avatarHeightScale:2});
       return (await packet).userData;
     };
@@ -117,7 +124,12 @@ try {
     const blocked = await guestLook(external);
     assert.equal(blocked.avatar,orbit);
     assert.equal(blocked.avatarHeightScale,undefined);
-    console.log('PASS guest built-ins, direct profile fallback, clear and equip checks');
+    assert.equal((await guestLook(witch)).avatar,witch);
+    const delayed = event(observer,'profile deferred');
+    observer.emit('set user data',{nickname:'Guest 1010',avatar:orbit});
+    const retryAfter = await delayed;
+    assert.ok(retryAfter > 0 && retryAfter <= 10000);
+    console.log('PASS guest built-ins, direct profile fallback, deferred profiles, clear and equip checks');
     const device=(await rpc(player,{op:'device'})).data;
     const grant=(await rpc(player,{op:'poll',deviceCode:device.deviceCode})).data;
     assert.equal((await rpc(player,{op:'session',token:grant.accessToken})).data.account.username,'SpacePlayer');
@@ -133,6 +145,13 @@ try {
     const access=event(player,'room access');player.emit('join-space',{roomId:'1',claimId:2});assert.equal((await access).canEdit,false);
     // A second socket cannot bypass equip by copying the public network descriptor.
     const impostor=await connect(url); await joinRoom(impostor);
+    const wardrobe = (socket,operation) => rpc(socket,{op:'spaceWardrobe',operation});
+    const look = {action:'load',accountId:account.id};
+    assert.equal((await wardrobe(impostor,look)).status,401);
+    assert.equal((await wardrobe(impostor,{...look,token})).status,400);
+    assert.equal((await wardrobe(impostor,{...look,action:'save',avatar:external})).status,422);
+    assert.equal((await wardrobe(player,{...look,accountId:revisionId})).status,401);
+    assert.deepEqual((await wardrobe(player,{...look,action:'save',avatar:id})).data,{avatar:id});
     const trail = (socket,operation) => rpc(socket,{op:'spaceTrail',operation});
     const load = {action:'load',accountId:account.id,room:1};
     assert.equal((await trail(impostor,load)).status,401);
@@ -156,6 +175,8 @@ try {
     assert.equal((await rpc(player,{op:'library'})).status,401);
     assert.equal((await rpc(player,{op:'session',token})).ok,true); await joinRoom(player);
     assert.equal((await rpc(player,{op:'equip',id,revisionId,sha256:sha})).ok,true);
+    assert.deepEqual((await wardrobe(player,look)).data,{avatar:id});
+    console.log('PASS private wardrobe restoration over a new session');
     console.log('PASS device/session/library, two-player verified avatar, spoof rejection, reconnect and no room-edit privilege');
     outage=true;
     await pause(62000); // Covers the real periodic refresh, without accelerating production timers.

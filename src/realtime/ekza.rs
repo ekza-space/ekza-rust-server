@@ -237,6 +237,7 @@ pub struct AccountState {
     pub device: Option<String>,
     pub gate: Arc<Mutex<()>>,
     pub trail_gate: Arc<Mutex<()>>,
+    pub wardrobe_gate: Arc<Mutex<()>>,
 }
 
 // Never forward arbitrary paths, headers, or a browser-supplied credential.
@@ -277,6 +278,18 @@ pub enum TrailOperation {
     },
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum WardrobeOperation {
+    Load { account_id: String },
+    Save { account_id: String, avatar: String },
+}
+
 enum MapKind {
     Trail,
     World,
@@ -315,6 +328,15 @@ async fn map_request(
         }
         return state.registry.request(endpoint, Some(data), None).await;
     }
+    account_request(state, id, endpoint, data).await
+}
+
+async fn account_request(
+    state: &ClientsState,
+    id: &str,
+    endpoint: &'static str,
+    data: Value,
+) -> Result<Value> {
     let token = {
         let clients = state.inner.read().await;
         let rec = clients.get(id).ok_or(Failure(410, "Disconnected."))?;
@@ -341,6 +363,9 @@ async fn map_request(
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum Request {
     Catalogue,
+    SpaceWardrobe {
+        operation: WardrobeOperation,
+    },
     SpaceTrail {
         operation: TrailOperation,
     },
@@ -381,12 +406,22 @@ pub async fn on_request(
         let Some(rec) = clients.get_mut(&id) else {
             return;
         };
-        if !rec.ekza_limits.try_take() {
+        // Saving an appearance must not consume the request needed to clear
+        // the previous equip or sign out. Keep both budgets bounded.
+        let wardrobe = matches!(payload, Ok(Request::SpaceWardrobe { .. }));
+        let budget = if wardrobe {
+            &mut rec.wardrobe_limits
+        } else {
+            &mut rec.ekza_limits
+        };
+        if !budget.try_take() {
             let _ = ack
                 .send(&json!({"ok":false,"status":429,"error":"Please wait before trying again."}));
             return;
         }
-        if matches!(
+        if wardrobe {
+            rec.ekza.wardrobe_gate.clone()
+        } else if matches!(
             payload,
             Ok(Request::SpaceTrail { .. } | Request::SpaceWorld { .. })
         ) {
@@ -425,6 +460,21 @@ pub async fn on_request(
 async fn execute(state: &ClientsState, id: &str, req: Request) -> Result<Value> {
     let registry = &state.registry;
     match req {
+        Request::SpaceWardrobe { operation } => {
+            if let WardrobeOperation::Save { avatar, .. } = &operation {
+                if avatar.len() > 64
+                    || !["hub:", "builtin:", "ekza:avatar:"]
+                        .iter()
+                        .any(|prefix| avatar.starts_with(prefix))
+                {
+                    return Err(Failure(422, "Choose a Space avatar."));
+                }
+            }
+            let data = serde_json::to_value(operation)
+                .map_err(|_| Failure(400, "Invalid avatar request."))?;
+            let reply = account_request(state, id, "/v1/account/space/wardrobe", data).await?;
+            Ok(json!({"avatar":reply["avatar"]}))
+        }
         Request::SpaceTrail { operation } => {
             map_request(state, id, operation, MapKind::Trail).await
         }

@@ -26,6 +26,15 @@ impl TokenBucket {
         self.try_take_at(Instant::now())
     }
 
+    /// An over-budget client can retry its latest profile instead of queuing
+    /// untrusted model URLs across a change of account on the server.
+    pub fn take_or_retry_ms(&mut self) -> Result<(), u64> {
+        if self.try_take() {
+            return Ok(());
+        }
+        Err(((1.0 - self.tokens) * 1000.0 / self.refill_per_sec).ceil() as u64)
+    }
+
     fn try_take_at(&mut self, now: Instant) -> bool {
         let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
         self.last = now;
@@ -67,6 +76,14 @@ impl Default for ClientLimits {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn retry_reports_time_to_refill_without_granting_extra_tokens() {
+        let mut b = TokenBucket::new(1, 0.1);
+        assert_eq!(b.take_or_retry_ms(), Ok(()));
+        assert!((1..=10_000).contains(&b.take_or_retry_ms().unwrap_err()));
+        assert!(!b.try_take());
+    }
 
     #[test]
     fn bucket_drains_and_refills() {
