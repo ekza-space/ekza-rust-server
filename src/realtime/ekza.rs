@@ -277,19 +277,38 @@ pub enum TrailOperation {
     },
 }
 
-async fn trail(state: &ClientsState, id: &str, operation: TrailOperation) -> Result<Value> {
+enum MapKind {
+    Trail,
+    World,
+}
+
+async fn map_request(
+    state: &ClientsState,
+    id: &str,
+    operation: TrailOperation,
+    kind: MapKind,
+) -> Result<Value> {
     let data =
         serde_json::to_value(&operation).map_err(|_| Failure(400, "Invalid trail request."))?;
-    if data["room"]
-        .as_u64()
-        .is_some_and(|r| !(1..=9_999_999).contains(&r))
-        || data["code"]
-            .as_str()
-            .is_some_and(|s| s.len() != 68 || !s.starts_with("sky1-"))
-    {
-        return Err(Failure(422, "Invalid trail data."));
+    let (endpoint, max_room) = match kind {
+        MapKind::Trail => ("/v1/account/space/trails", 9_999_999),
+        MapKind::World => ("/v1/account/space/worlds", 3),
+    };
+    let room = data["room"].as_u64();
+    let invalid = data["code"].as_str().is_some_and(|s| match kind {
+        MapKind::Trail => s.len() != 68 || !s.starts_with("sky1-"),
+        MapKind::World => {
+            !(5..=6149).contains(&s.len())
+                || (s.len() - 5) % 3 != 0
+                || !s.starts_with(&format!("oi1-{}", room.unwrap_or(0)))
+                || !s
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        }
+    });
+    if invalid || room.is_some_and(|r| !(1..=max_room).contains(&r)) {
+        return Err(Failure(422, "Invalid map data."));
     }
-    let endpoint = "/v1/account/space/trails";
     if let TrailOperation::Open { share_id } = operation {
         if !uuid(&share_id) {
             return Err(Failure(422, "Invalid trail link."));
@@ -323,6 +342,9 @@ async fn trail(state: &ClientsState, id: &str, operation: TrailOperation) -> Res
 pub enum Request {
     Catalogue,
     SpaceTrail {
+        operation: TrailOperation,
+    },
+    SpaceWorld {
         operation: TrailOperation,
     },
     Device,
@@ -364,7 +386,10 @@ pub async fn on_request(
                 .send(&json!({"ok":false,"status":429,"error":"Please wait before trying again."}));
             return;
         }
-        if matches!(payload, Ok(Request::SpaceTrail { .. })) {
+        if matches!(
+            payload,
+            Ok(Request::SpaceTrail { .. } | Request::SpaceWorld { .. })
+        ) {
             rec.ekza.trail_gate.clone()
         } else {
             rec.ekza.gate.clone()
@@ -400,7 +425,12 @@ pub async fn on_request(
 async fn execute(state: &ClientsState, id: &str, req: Request) -> Result<Value> {
     let registry = &state.registry;
     match req {
-        Request::SpaceTrail { operation } => trail(state, id, operation).await,
+        Request::SpaceTrail { operation } => {
+            map_request(state, id, operation, MapKind::Trail).await
+        }
+        Request::SpaceWorld { operation } => {
+            map_request(state, id, operation, MapKind::World).await
+        }
         Request::Catalogue => Ok(json!({"items":registry.catalogue(false).await?})),
         Request::Device => {
             let v = registry

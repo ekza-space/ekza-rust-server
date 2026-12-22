@@ -153,6 +153,10 @@ are `{ok:true,data}` or `{ok:false,status,error}`. Operations:
   save, publish and unpublish require the current socket account and a
   valid Space session. Writes carry the last observed revision. On 409
   the client must read again before asking the player which draft to keep.
+- `spaceWorld {operation}` uses the same session and revision protocol for
+  Orbit Isles under `/v1/account/space/worlds`. Its room is a personal slot
+  from 1 through 3. Apply Registry migration `202612220002_orbit_isles.sql`
+  first. Shared room permissions and poses remain independent.
 - `equip {id,revisionId,sha256}`: validates against the server's catalogue and broadcasts
   the canonical `ekza-v2:<JSON rendition>` reference. Copied references cannot equip.
 - `clear {avatar}`: explicitly returns to the legacy/default avatar path.

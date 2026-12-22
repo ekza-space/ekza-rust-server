@@ -52,6 +52,11 @@ const mock = createServer(async (req,res) => {
     return reply({projectId:'ekza-space',expiresAt:new Date(Date.now()+600000).toISOString(),account});
   }
   if (req.url === '/v1/account/library') return reply({schema:'ekza.account.library.v1',projectId:'ekza-space',items:[avatar]});
+  if (req.url === '/v1/account/space/worlds') {
+    if (body.action === 'open') assert.equal(req.headers.authorization, undefined);
+    else assert.equal(req.headers.authorization, 'Bearer ' + token);
+    return reply({room:1,code:'oi1-1AAA'});
+  }
   if (req.url === '/v1/account/space/trails') {
     if (body.action === 'open') {
       assert.equal(req.headers.authorization, undefined);
@@ -122,6 +127,13 @@ try {
     assert.equal((await trail(player,{...load,action:'save',revision:0,code:'sky1-'+'A'.repeat(63)})).status,409);
     assert.equal((await trail(impostor,{action:'open',shareId:revisionId})).data.room,1);
     console.log('PASS private trail identity, guest link and revision conflict');
+    const world = (socket,operation) => rpc(socket,{op:'spaceWorld',operation});
+    assert.equal((await world(impostor,load)).status,401);
+    assert.equal((await world(player,{...load,room:4})).status,422);
+    assert.equal((await world(player,{...load,action:'save',revision:0,code:'oi1-2ABC'})).status,422);
+    assert.equal((await world(player,load)).data.code,'oi1-1AAA');
+    assert.equal((await world(impostor,{action:'open',shareId:revisionId})).data.code,'oi1-1AAA');
+    console.log('PASS Orbit Isles validation and identity isolation');
     const forged=event(observer,'new user',v=>v.id===impostor.id);
     impostor.emit('set user data',{nickname:'Copy',avatar:equipped.data.networkAvatar}); assert.equal((await forged).userData.avatar,'');
     // Reconnect requires reauthentication, then restores the exact selected release.
