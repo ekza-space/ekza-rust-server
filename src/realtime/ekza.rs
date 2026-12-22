@@ -482,7 +482,10 @@ async fn execute(state: &ClientsState, id: &str, req: Request) -> Result<Value> 
                     != Some(&session["account"]["id"])
                 {
                     rec.ekza.avatar = None;
-                    rec.info.avatar.clear();
+                    if !guest::bundled(&rec.info.avatar) {
+                        rec.info.avatar = guest::DEFAULT.into();
+                    }
+                    rec.info.avatar_height_scale = None;
                 }
                 rec.info.nickname = truncate(
                     session["account"]["username"].as_str().unwrap_or(""),
@@ -527,7 +530,11 @@ async fn execute(state: &ClientsState, id: &str, req: Request) -> Result<Value> 
                 return Err(Failure(400, "Choose an approved avatar through equip."));
             }
             if let Some(rec) = state.inner.write().await.get_mut(id) {
+                if rec.ekza.session.is_none() && !guest::bundled(&avatar) {
+                    return Err(Failure(401, "Sign in to Ekza Hub to wear this avatar."));
+                }
                 rec.ekza.avatar = None;
+                rec.info.avatar_height_scale = None;
                 rec.info.avatar = truncate(&avatar, MAX_AVATAR_LEN);
             }
             Ok(json!({}))
@@ -541,6 +548,16 @@ async fn execute(state: &ClientsState, id: &str, req: Request) -> Result<Value> 
             revision_id,
             sha256,
         } => {
+            // Session changes and equip use the same per-socket gate.
+            if !state
+                .inner
+                .read()
+                .await
+                .get(id)
+                .is_some_and(|c| c.ekza.session.is_some())
+            {
+                return Err(Failure(401, "Sign in to Ekza Hub to wear this avatar."));
+            }
             let avatar = registry
                 .catalogue(false)
                 .await?
@@ -571,7 +588,8 @@ async fn clear_account(state: &ClientsState, id: &str) {
         rec.ekza.device = None;
         rec.ekza.avatar = None;
         rec.info.nickname = "Guest".into();
-        rec.info.avatar.clear();
+        rec.info.avatar = guest::DEFAULT.into();
+        rec.info.avatar_height_scale = None;
     }
 }
 async fn broadcast(io: &SocketIo, state: &ClientsState, id: &str) {
@@ -653,7 +671,8 @@ async fn refresh_client(
                 })
             }) {
                 rec.ekza.avatar = None;
-                rec.info.avatar.clear();
+                rec.info.avatar = guest::DEFAULT.into();
+                rec.info.avatar_height_scale = None;
                 revoked = Some("avatar");
             }
         }

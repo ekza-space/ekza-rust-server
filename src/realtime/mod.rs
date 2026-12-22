@@ -64,7 +64,7 @@ struct ClientsState {
 
 struct ClientRecord {
     info: ClientInfo,
-    /// Opaque browser secret used only to collapse duplicate tabs in one room.
+    /// Private presence handle for reconnects. Space creates one per tab.
     /// It is deliberately never included in outbound presence payloads.
     presence_token: Option<String>,
     motion: Option<Motion>,
@@ -235,16 +235,25 @@ impl ClientsState {
             // handler is still finishing.
             let entry = guard.get_mut(id)?;
             let requested = data.avatar.unwrap_or_default();
-            if let Some(approved) = &entry.ekza.avatar {
+            // This is also used by legacy clients and wallet sessions. Neither a
+            // signed wallet nor a public model reference is a Hub sign-in.
+            if entry.ekza.session.is_none() {
+                entry.info.avatar = if guest::bundled(&requested) {
+                    requested
+                } else {
+                    guest::DEFAULT.to_owned()
+                };
+            } else if let Some(approved) = &entry.ekza.avatar {
                 entry.info.avatar = approved.reference();
             } else if !requested.starts_with(ekza::PREFIX) {
                 entry.info.avatar = truncate(&requested, MAX_AVATAR_LEN);
             }
-            entry.info.avatar_height_scale = if entry.ekza.avatar.is_some() {
-                None
-            } else {
-                sanitize_avatar_height_scale(data.avatar_height_scale)
-            };
+            entry.info.avatar_height_scale =
+                if entry.ekza.session.is_none() || entry.ekza.avatar.is_some() {
+                    None
+                } else {
+                    sanitize_avatar_height_scale(data.avatar_height_scale)
+                };
             entry.info.nickname = if let Some(session) = &entry.ekza.session {
                 truncate(
                     session["account"]["username"].as_str().unwrap_or("Guest"),

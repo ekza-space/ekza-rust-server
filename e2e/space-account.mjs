@@ -103,11 +103,26 @@ try {
     observer.on('new user',v=>{if(v.id===player.id){latest=v.userData;assert.ok(!JSON.stringify(v).includes(token));assert.ok(!JSON.stringify(v).includes(account.id));}});
     assert.equal((await rpc(player,{op:'session',token:'legacy-library-token'.repeat(4)})).status,401);
     assert.equal((await rpc(player,{op:'catalogue'})).data.items.length,1);
-    assert.equal((await rpc(player,{op:'equip',id,revisionId,sha256:'f'.repeat(64)})).status,409);
+    const orbit = '/avatars/defaults/orbit.glb';
+    const witch = '/avatars/defaults/witch.glb';
+    const external = 'https://example.test/avatars/defaults/witch.glb';
+    assert.equal((await rpc(observer,{op:'equip',id,revisionId,sha256:sha})).status,401);
+    assert.equal((await rpc(observer,{op:'clear',avatar:external})).status,401);
+    const guestLook = async avatar => {
+      const packet = event(player,'new user',v=>v.id===observer.id);
+      observer.emit('set user data',{nickname:'Guest 1010',avatar,avatarHeightScale:2});
+      return (await packet).userData;
+    };
+    assert.equal((await guestLook(witch)).avatar,witch);
+    const blocked = await guestLook(external);
+    assert.equal(blocked.avatar,orbit);
+    assert.equal(blocked.avatarHeightScale,undefined);
+    console.log('PASS guest built-ins, direct profile fallback, clear and equip checks');
     const device=(await rpc(player,{op:'device'})).data;
     const grant=(await rpc(player,{op:'poll',deviceCode:device.deviceCode})).data;
     assert.equal((await rpc(player,{op:'session',token:grant.accessToken})).data.account.username,'SpacePlayer');
     assert.equal((await rpc(player,{op:'library'})).data.items[0].id,id);
+    assert.equal((await rpc(player,{op:'equip',id,revisionId,sha256:'f'.repeat(64)})).status,409);
     const equipped=await rpc(player,{op:'equip',id,revisionId,sha256:sha}); assert.equal(equipped.ok,true);
     await pause(100); assert.equal(latest.avatar,equipped.data.networkAvatar); assert.equal(latest.nickname,'SpacePlayer');
     const descriptor=JSON.parse(latest.avatar.slice('ekza-v2:'.length));
@@ -135,7 +150,7 @@ try {
     assert.equal((await world(impostor,{action:'open',shareId:revisionId})).data.code,'oi1-1AAA');
     console.log('PASS Orbit Isles validation and identity isolation');
     const forged=event(observer,'new user',v=>v.id===impostor.id);
-    impostor.emit('set user data',{nickname:'Copy',avatar:equipped.data.networkAvatar}); assert.equal((await forged).userData.avatar,'');
+    impostor.emit('set user data',{nickname:'Copy',avatar:equipped.data.networkAvatar}); assert.equal((await forged).userData.avatar,orbit);
     // Reconnect requires reauthentication, then restores the exact selected release.
     player.disconnect(); const connected=event(player,'auth nonce');player.connect();await connected;
     assert.equal((await rpc(player,{op:'library'})).status,401);
@@ -150,7 +165,7 @@ try {
     outage=false;empty=true;
     assert.equal((await rpc(player,{op:'catalogue'})).data.items.length,0);
     const revokedAvatar=event(player,'ekza revoked',v=>v.kind==='avatar',65000);await revokedAvatar;
-    await pause(100);assert.equal(latest.avatar,'');
+    await pause(100);assert.equal(latest.avatar,orbit);
     revoked=true;
     assert.equal((await rpc(player,{op:'library'})).status,401);await pause(100);assert.equal(latest.nickname,'Guest');
     assert.equal((await rpc(player,{op:'session',token})).status,401);

@@ -19,6 +19,12 @@ const AVATARS: &[&str] = &[
 
 const NAME: &str = "Guest";
 
+pub(super) fn bundled(avatar: &str) -> bool {
+    AVATARS.contains(&avatar)
+}
+
+pub(super) const DEFAULT: &str = AVATARS[0];
+
 // The join handler can run before the first profile update. Existing peers
 // should see a complete anonymous player even if no update ever arrives.
 pub(super) fn initial_info() -> ClientInfo {
@@ -32,11 +38,7 @@ pub(super) fn initial_info() -> ClientInfo {
 pub(super) fn profile(mut data: UserDataPayload) -> UserDataPayload {
     data.nickname = Some(NAME.into());
     data.avatar_height_scale = None;
-    if !data
-        .avatar
-        .as_deref()
-        .is_some_and(|avatar| AVATARS.contains(&avatar))
-    {
+    if !data.avatar.as_deref().is_some_and(bundled) {
         data.avatar = Some(AVATARS[0].into());
     }
     data
