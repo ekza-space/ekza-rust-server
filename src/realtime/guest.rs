@@ -4,6 +4,7 @@ use super::{ClientInfo, RoomErrorCode, RoomProgramRecord, UserDataPayload};
 // Keep this in sync with Core's bundled defaultAvatars.ts, without accepting
 // arbitrary URL suffixes, absolute references or account avatar descriptors.
 const AVATARS: &[&str] = &[
+    "/avatars/defaults/orbit.glb",
     "/avatars/defaults/witch.glb",
     "/avatars/defaults/astronaut.glb",
     "/avatars/defaults/chad.glb",
@@ -122,29 +123,25 @@ mod tests {
     fn a_guest_without_profile_data_is_visible_immediately() {
         let info = initial_info();
         assert_eq!(info.nickname, "Guest");
-        assert_eq!(info.avatar, "/avatars/defaults/witch.glb");
+        assert_eq!(info.avatar, "/avatars/defaults/orbit.glb");
         assert_eq!(info.avatar_height_scale, None);
         assert_eq!(info.wallet, None);
     }
 
     #[test]
     fn profile_only_preserves_bundled_choices_and_private_presence_token() {
-        for input in [
-            "/avatars/defaults/astronaut.glb",
-            "https://invalid.example/private",
-            "/avatars/defaults/kate.glb?x",
-        ] {
+        let fallback = "/avatars/defaults/orbit.glb";
+        for (input, expected) in AVATARS.iter().map(|&url| (url, url)).chain([
+            ("/avatars/defaults/unknown.glb", fallback),
+            ("https://invalid.example/private", fallback),
+            ("/avatars/defaults/kate.glb?x", fallback),
+        ]) {
             let p = profile(UserDataPayload {
                 nickname: Some("private".into()),
                 avatar: Some(input.into()),
                 avatar_height_scale: Some(1.5),
                 presence_token: Some("tab".into()),
             });
-            let expected = if input == AVATARS[1] {
-                AVATARS[1]
-            } else {
-                AVATARS[0]
-            };
             assert_eq!(p.avatar.as_deref(), Some(expected));
             assert_eq!(p.nickname.as_deref(), Some("Guest"));
             assert_eq!(p.avatar_height_scale, None);
