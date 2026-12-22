@@ -21,6 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use socketioxide::extract::{AckSender, SocketRef, State, TryData};
+use socketioxide::handler::ConnectHandler;
 use socketioxide::socket::Sid;
 use socketioxide::{layer::SocketIoLayer, SocketIo};
 use solana_pubkey::Pubkey;
@@ -168,16 +169,15 @@ impl ClientsState {
         }
     }
 
-    async fn insert_default(&self, id: String) -> String {
+    async fn insert_default(&self, id: String) {
         let mut guard = self.inner.write().await;
-        let rec = guard.entry(id).or_insert_with(|| {
+        guard.entry(id).or_insert_with(|| {
             let mut record = ClientRecord::new();
             if self.guest_rooms.is_some() {
                 record.info = guest::initial_info();
             }
             record
         });
-        rec.nonce.clone()
     }
 
     /// Spend one token of `which` for client `id`. `false` = rate limited.
@@ -901,23 +901,20 @@ pub async fn build_layer(
 }
 
 pub fn register_handlers(io: &SocketIo) {
-    io.ns("/", on_connect);
+    io.ns("/", on_connect.with(prepare_socket));
 }
 
-async fn on_connect(s: SocketRef, _io: SocketIo, state: State<ClientsState>) {
-    let id = s.id.to_string();
-    let nonce = state.insert_default(id.clone()).await;
-    let count = state.len().await;
-    tracing::info!(client_id = %id, client_count = count, "client connected");
-
+// Socket.IO sends CONNECT before scheduling the async connect handler. A
+// fast client may immediately send its profile, sign-in and room claim.
+// Install the listeners and membership record before acknowledging it.
+async fn prepare_socket(
+    s: SocketRef,
+    io: SocketIo,
+    State(state): State<ClientsState>,
+) -> Result<(), &'static str> {
+    let sid = s.id;
+    state.insert_default(sid.to_string()).await;
     if state.guest_rooms.is_none() {
-        let _ = s.emit(
-            "auth nonce",
-            &AuthNonceBroadcast {
-                message: auth::auth_message(&nonce),
-                nonce,
-            },
-        );
         s.on("auth", on_auth);
         s.on("ekza request", ekza::on_request);
         s.on("chat message", on_chat_message);
@@ -930,6 +927,38 @@ async fn on_connect(s: SocketRef, _io: SocketIo, state: State<ClientsState>) {
     s.on("leave-space", on_leave_space);
     s.on("request room program", on_request_room_program);
     s.on_disconnect(on_disconnect);
+    // A transport lost during the handshake can skip the disconnect hook.
+    // Never retain its provisional record or touch a joined socket.
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        if io.get_socket(sid).is_none() {
+            let mut clients = state.inner.write().await;
+            let id = sid.to_string();
+            if clients.get(&id).is_some_and(|c| c.room_id.is_none()) {
+                clients.remove(&id);
+            }
+        }
+    });
+    Ok(())
+}
+
+async fn on_connect(s: SocketRef, state: State<ClientsState>) {
+    let id = s.id.to_string();
+    let (nonce, count) = {
+        let clients = state.inner.read().await;
+        let Some(rec) = clients.get(&id) else { return };
+        (rec.nonce.clone(), clients.len())
+    };
+    tracing::info!(client_id = %id, client_count = count, "client connected");
+    if state.guest_rooms.is_none() {
+        let _ = s.emit(
+            "auth nonce",
+            &AuthNonceBroadcast {
+                message: auth::auth_message(&nonce),
+                nonce,
+            },
+        );
+    }
 }
 
 async fn on_auth(s: SocketRef, state: State<ClientsState>, TryData(payload): TryData<AuthPayload>) {
