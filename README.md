@@ -7,8 +7,8 @@ chat and per-space room state over Socket.IO (axum + socketioxide).
 
 | Concern | Rule |
 |---|---|
-| Identity | Wallet signature (`auth`) and separately consented Ekza account session (`ekza request`). Account-only and guest sessions cannot edit rooms. |
-| Rooms | `join-space` accepts only space ids `1..=Config.total_spaces`, read from the `solana_ekza_space` program. |
+| Identity | Wallet signature (`auth`) and separately consented Ekza account session (`ekza request`). Only authorized wallets can edit room programs. Guests can change blocks in the public Sandbox. |
+| Rooms | Space IDs must be in `1..=Config.total_spaces`. The full service also accepts `<spaceId>/world/<1..3>` for separate island rosters. |
 | Edits | `room program update` requires the signer to be the **current NFT holder** of that space, an on-chain **editor** (only while `Space.owner` still equals the holder), or a `MODERATOR_WALLETS` entry. Resolved via RPC, cached `OWNERSHIP_CACHE_SECS`. |
 | Concurrency | Client echoes the `serverRevision` it last saw; mismatch → `rejected: "stale_revision"` with the current state. |
 | Durability | Every applied update is written to `DATA_DIR/rooms/<id>.json` (atomic rename) **before** broadcast. Survives restarts. |
@@ -21,7 +21,7 @@ chat and per-space room state over Socket.IO (axum + socketioxide).
 | Event | Payload | Notes |
 |---|---|---|
 | `auth` | `{ pubkey, signature }` base58 | Sign the `message` from `auth nonce` with `signMessage`. |
-| `join-space` | `"<spaceId>"` or `{ roomId, presenceToken?, claimId? }` | Object form atomically claims a presence. A monotonic `claimId` rejects stale navigation. Replies include `existing clients`, `presence ready`, `room program state`, `room access`. |
+| `join-space` | `"<spaceId>"` or `{ roomId, presenceToken?, claimId? }` | Object form atomically claims a presence. A monotonic `claimId` rejects stale navigation. All rooms get `existing clients` and `presence ready`. Only numeric rooms get `room program state` and `room access`. |
 | `leave-space` | `"<spaceId>"` or `{ roomId, claimId? }` | A newer claim-aware leave also cancels an in-flight join. |
 | `set user data` | `{ nickname, avatar, avatarHeightScale?, presenceToken? }` | ≤32 / ≤512 chars. Full Space sends a private per-tab token for reconnects. Guests may wear only bundled paths. Other choices and height overrides require a Hub session. |
 | `move` | `{ position:[x,y,z], rotation, seq?, sentAt? }` | |
@@ -39,6 +39,27 @@ Server → client: `auth nonce { nonce, message }`, `auth result { ok, wallet?, 
 `invalid_room | chain_unavailable | auth_required | forbidden | stale_revision | invalid_state | rate_limited | storage_failed`,
 plus `existing clients`, `new user`, `move`, `chat message`, `delete`. Presence
 snapshots and `new user`/`move` payloads include `avatarHeightScale` when set.
+
+## Public Sandbox
+
+Only visitors currently in `1/world/3` on the full service can use these
+events. The reviewed guest endpoint has no Sandbox handlers.
+
+* `sandbox sync` takes an acknowledgement callback and returns
+  `{version: 1, revision, cells}`. Cells are changes from the Blank canvas
+  seed, keyed by cell index. Zero denotes a hole.
+* `sandbox edit` takes `{id, from, value}` and an acknowledgement callback.
+  The expected material must match that cell. A successful commit returns
+  `{revision, id, value}` and emits the same `sandbox block` delta to peers.
+  On `{error: "conflict"}` or a revision gap, fetch a fresh snapshot.
+* The public world has a protected landing strip, a limit of 2,048 changed
+  cells and a per-socket budget of eight requests per second with a burst of 16.
+  There is no public whole-map replacement or reset.
+
+Include `DATA_DIR/sandboxes/1.json` in backups alongside `DATA_DIR/rooms/`.
+A single server process serializes writes and atomically replaces this file
+before acknowledging each edit. Unreadable saves block editing until repaired.
+The registry's personal worlds remain separate.
 
 ## Editable levels
 
