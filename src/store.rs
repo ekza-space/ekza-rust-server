@@ -23,7 +23,14 @@ pub enum StoreError {
 
 impl RoomStore {
     pub async fn open(data_dir: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let root = data_dir.as_ref().join("rooms");
+        Self::open_at(data_dir.as_ref().join("rooms")).await
+    }
+
+    pub(crate) async fn open_sandboxes(data_dir: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::open_at(data_dir.as_ref().join("sandboxes")).await
+    }
+
+    async fn open_at(root: PathBuf) -> Result<Self, StoreError> {
         fs::create_dir_all(&root).await?;
         Ok(Self { root })
     }

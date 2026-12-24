@@ -13,6 +13,7 @@
 
 mod ekza;
 mod guest;
+mod sandbox;
 mod validate;
 
 use std::collections::{BTreeMap, HashMap};
@@ -58,13 +59,14 @@ struct ClientsState {
     room_programs: Arc<RwLock<HashMap<u32, RoomProgramRecord>>>,
     chain: ChainClient,
     store: RoomStore,
+    sandbox: Option<Arc<sandbox::Sandbox>>,
     moderators: Arc<Vec<Pubkey>>,
     registry: ekza::Registry,
     guest_rooms: Option<Arc<BTreeMap<u32, u64>>>,
 }
 
 /// A world has its own roster and movement stream. Only the main space
-/// participates in room programs, storage and ownership checks.
+/// participates in room programs and ownership checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PresenceRoom {
     Space(u32),
@@ -115,6 +117,7 @@ struct ClientRecord {
     ekza: ekza::AccountState,
     ekza_limits: crate::limits::TokenBucket,
     wardrobe_limits: crate::limits::TokenBucket,
+    sandbox_limits: crate::limits::TokenBucket,
 }
 
 impl ClientRecord {
@@ -133,6 +136,7 @@ impl ClientRecord {
             ekza: ekza::AccountState::default(),
             ekza_limits: crate::limits::TokenBucket::new(8, 1.0),
             wardrobe_limits: crate::limits::TokenBucket::new(3, 1.0),
+            sandbox_limits: crate::limits::TokenBucket::new(16, 8.0),
         }
     }
 }
@@ -200,6 +204,7 @@ impl ClientsState {
             room_programs: Arc::new(RwLock::new(HashMap::new())),
             chain,
             store,
+            sandbox: None,
             moderators: Arc::new(moderators),
             registry: ekza::Registry::new(String::new()),
             guest_rooms: None,
@@ -958,6 +963,8 @@ pub async fn build_layer(
     state.guest_rooms = config.guest_rooms.clone().map(Arc::new);
     if state.guest_rooms.is_none() {
         state.registry = ekza::Registry::new(config.ekza_registry_url.clone());
+        let store = RoomStore::open_sandboxes(&config.data_dir).await?;
+        state.sandbox = Some(Arc::new(sandbox::Sandbox::new(store)));
     }
     let (layer, io) = SocketIo::builder()
         .req_path(config.socket_path())
@@ -991,6 +998,8 @@ async fn prepare_socket(
         s.on("chat message", on_chat_message);
         s.on("goto", on_goto);
         s.on("room program update", on_room_program_update);
+        s.on("sandbox sync", sandbox::sync);
+        s.on("sandbox edit", sandbox::edit);
     }
     s.on("set user data", on_set_user_data);
     s.on("move", on_move);
