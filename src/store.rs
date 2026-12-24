@@ -30,6 +30,10 @@ impl RoomStore {
         Self::open_at(data_dir.as_ref().join("sandboxes")).await
     }
 
+    pub(crate) async fn open_planets(data_dir: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::open_at(data_dir.as_ref().join("planet-demos")).await
+    }
+
     async fn open_at(root: PathBuf) -> Result<Self, StoreError> {
         fs::create_dir_all(&root).await?;
         Ok(Self { root })

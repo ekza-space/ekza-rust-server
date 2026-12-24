@@ -13,6 +13,7 @@
 
 mod ekza;
 mod guest;
+mod planets;
 mod sandbox;
 mod validate;
 
@@ -60,6 +61,7 @@ struct ClientsState {
     chain: ChainClient,
     store: RoomStore,
     sandbox: Option<Arc<sandbox::Sandbox>>,
+    planets: Option<Arc<planets::Studios>>,
     moderators: Arc<Vec<Pubkey>>,
     registry: ekza::Registry,
     guest_rooms: Option<Arc<BTreeMap<u32, u64>>>,
@@ -71,10 +73,15 @@ struct ClientsState {
 enum PresenceRoom {
     Space(u32),
     World(u32, u8),
+    Planet(u8),
 }
 
 impl PresenceRoom {
     fn parse(raw: &str) -> Option<Self> {
+        if let Some(number) = raw.strip_prefix("1/planet/") {
+            let id = number.parse::<u8>().ok()?;
+            return (planets::valid_id(id) && number == id.to_string()).then_some(Self::Planet(id));
+        }
         let (base, slot) = match raw.split_once("/world/") {
             Some((base, slot @ ("1" | "2" | "3"))) => (base, Some(slot.parse().ok()?)),
             Some(_) => return None,
@@ -97,6 +104,7 @@ impl std::fmt::Display for PresenceRoom {
         match self {
             Self::Space(id) => write!(f, "{id}"),
             Self::World(id, slot) => write!(f, "{id}/world/{slot}"),
+            Self::Planet(id) => write!(f, "1/planet/{id}"),
         }
     }
 }
@@ -118,6 +126,7 @@ struct ClientRecord {
     ekza_limits: crate::limits::TokenBucket,
     wardrobe_limits: crate::limits::TokenBucket,
     sandbox_limits: crate::limits::TokenBucket,
+    planet_limits: crate::limits::TokenBucket,
 }
 
 impl ClientRecord {
@@ -137,6 +146,7 @@ impl ClientRecord {
             ekza_limits: crate::limits::TokenBucket::new(8, 1.0),
             wardrobe_limits: crate::limits::TokenBucket::new(3, 1.0),
             sandbox_limits: crate::limits::TokenBucket::new(16, 8.0),
+            planet_limits: crate::limits::TokenBucket::new(12, 3.0),
         }
     }
 }
@@ -205,6 +215,7 @@ impl ClientsState {
             chain,
             store,
             sandbox: None,
+            planets: None,
             moderators: Arc::new(moderators),
             registry: ekza::Registry::new(String::new()),
             guest_rooms: None,
@@ -367,7 +378,7 @@ impl ClientsState {
                 entry.info.position = match room_id {
                     PresenceRoom::Space(_) => vec![0.0; 3],
                     // Wait for the first actual pose before rendering a world visitor.
-                    PresenceRoom::World(_, _) => Vec::new(),
+                    PresenceRoom::World(_, _) | PresenceRoom::Planet(_) => Vec::new(),
                 };
                 entry.info.rotation = 0.0;
                 entry.last_client_move_seq = 0;
@@ -472,6 +483,12 @@ impl ClientsState {
             PresenceRoom::Space(id) => {
                 self.validate_room_id(id, raw).await?;
                 self.ensure_room_loaded(id).await?;
+            }
+            PresenceRoom::Planet(_) => {
+                if self.guest_rooms.is_some() || self.planets.is_none() {
+                    return Err(RoomErrorCode::InvalidRoom);
+                }
+                self.validate_room_id(1, raw).await?;
             }
             PresenceRoom::World(id, _) => {
                 // The restricted guest service serves only reviewed spaces.
@@ -965,6 +982,8 @@ pub async fn build_layer(
         state.registry = ekza::Registry::new(config.ekza_registry_url.clone());
         let store = RoomStore::open_sandboxes(&config.data_dir).await?;
         state.sandbox = Some(Arc::new(sandbox::Sandbox::new(store)));
+        let store = RoomStore::open_planets(&config.data_dir).await?;
+        state.planets = Some(planets::Studios::start(store));
     }
     let (layer, io) = SocketIo::builder()
         .req_path(config.socket_path())
@@ -998,6 +1017,7 @@ async fn prepare_socket(
         s.on("chat message", on_chat_message);
         s.on("goto", on_goto);
         s.on("room program update", on_room_program_update);
+        s.on("planet request", planets::handle);
         s.on("sandbox sync", sandbox::sync);
         s.on("sandbox edit", sandbox::edit);
     }
