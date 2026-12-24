@@ -599,12 +599,12 @@ async fn execute(state: &ClientsState, id: &str, req: Request) -> Result<Value> 
             sha256,
         } => {
             // Session changes and equip use the same per-socket gate.
-            if !state
+            if state
                 .inner
                 .read()
                 .await
                 .get(id)
-                .is_some_and(|c| c.ekza.session.is_some())
+                .is_none_or(|c| c.ekza.session.is_none())
             {
                 return Err(Failure(401, "Sign in to Ekza Hub to wear this avatar."));
             }
