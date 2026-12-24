@@ -1,0 +1,133 @@
+{
+  "schema": "ekza.space.props.v1",
+  "items": [
+    {
+      "id": "cloud-sofa",
+      "title": "Cloud Sofa",
+      "category": "Seating",
+      "author": "Ekza",
+      "license": "CC0-1.0",
+      "priceMinor": 0,
+      "currency": "USD",
+      "sha256": "7bd0678b0ffc4d5711026b52853311e7b8b2cf51c6ca0a50a37e7f388401dc99",
+      "bytes": 194640,
+      "size": [
+        3.85,
+        1.697,
+        1.476
+      ]
+    },
+    {
+      "id": "tidal-piano",
+      "title": "Tidal Piano",
+      "category": "Music",
+      "author": "Ekza",
+      "license": "CC0-1.0",
+      "priceMinor": 0,
+      "currency": "USD",
+      "sha256": "45b56cbc3cbcc5c3ded7e72f647aab0cfb5aa5c3011738536525722a9fa350c3",
+      "bytes": 250092,
+      "size": [
+        2.644,
+        2.078,
+        1.965
+      ]
+    },
+    {
+      "id": "banana-palm",
+      "title": "Banana Palm",
+      "category": "Plants",
+      "author": "Ekza",
+      "license": "CC0-1.0",
+      "priceMinor": 0,
+      "currency": "USD",
+      "sha256": "6567d6a37a40b0314c29dcb4ef083548ec7588a23df8221edf53300f11c69092",
+      "bytes": 284928,
+      "size": [
+        2.187,
+        3.045,
+        1.941
+      ]
+    },
+    {
+      "id": "apricot-chair",
+      "title": "Apricot Chair",
+      "category": "Seating",
+      "author": "Ekza",
+      "license": "CC0-1.0",
+      "priceMinor": 0,
+      "currency": "USD",
+      "sha256": "06e5526369cdfa493abb34adbc5ce0bf112c72af5a0292037e5f2a43a6a4c5b2",
+      "bytes": 114624,
+      "size": [
+        1.834,
+        1.879,
+        1.551
+      ]
+    },
+    {
+      "id": "sunday-table",
+      "title": "Sunday Table",
+      "category": "Tables",
+      "author": "Ekza",
+      "license": "CC0-1.0",
+      "priceMinor": 0,
+      "currency": "USD",
+      "sha256": "775f57e758797d6a7791b0f75e666fe5b219e859e0c22b9fdbfd54acfbba981b",
+      "bytes": 114576,
+      "size": [
+        2.092,
+        1.113,
+        2.092
+      ]
+    },
+    {
+      "id": "sunset-lamp",
+      "title": "Sunset Lamp",
+      "category": "Lighting",
+      "author": "Ekza",
+      "license": "CC0-1.0",
+      "priceMinor": 0,
+      "currency": "USD",
+      "sha256": "7869288d32004a70da3ebef7ad269548709526762181683ce2e3e014ee8937e1",
+      "bytes": 74684,
+      "size": [
+        1.436,
+        3.091,
+        1.436
+      ]
+    },
+    {
+      "id": "orbit-shelf",
+      "title": "Orbit Shelf",
+      "category": "Storage",
+      "author": "Ekza",
+      "license": "CC0-1.0",
+      "priceMinor": 0,
+      "currency": "USD",
+      "sha256": "a29f23b535732e00c8f5acf9413ea2faa94443fcde6d646a576b34abc22a8ccf",
+      "bytes": 280608,
+      "size": [
+        2.55,
+        3.7,
+        0.817
+      ]
+    },
+    {
+      "id": "solstice-rug",
+      "title": "Solstice Rug",
+      "category": "Rugs",
+      "author": "Ekza",
+      "license": "CC0-1.0",
+      "priceMinor": 0,
+      "currency": "USD",
+      "sha256": "970fa456bfce019e3e0081b0fc593afbec1471f3e6f2e0aa64bccc37879f34c8",
+      "bytes": 155948,
+      "size": [
+        4.272,
+        0.075,
+        4.272
+      ]
+    }
+  ]
+}

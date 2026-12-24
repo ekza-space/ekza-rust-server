@@ -14,6 +14,7 @@
 mod ekza;
 mod guest;
 mod planets;
+mod props;
 mod sandbox;
 mod validate;
 
@@ -1626,6 +1627,21 @@ async fn on_room_program_update(
         return;
     }
 
+    let ids = payload
+        .state
+        .objects
+        .iter()
+        .filter_map(|o| o.model_data_url.as_deref()?.strip_prefix("ekza:prop:"))
+        .collect();
+    if !props::allow(&state, &id, ids).await {
+        emit_room_error(
+            &s,
+            room_id,
+            RoomErrorCode::Forbidden,
+            Some("Missing Hub placement licence.".into()),
+        );
+        return;
+    }
     let expected = payload.server_revision.unwrap_or(0);
     match state
         .apply_room_update(

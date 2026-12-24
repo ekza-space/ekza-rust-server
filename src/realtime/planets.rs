@@ -38,6 +38,25 @@ fn valid_key(key: &str) -> bool {
     key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+// Positions are quarter units. Keep the mural, deck edge and entry row clear.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Placement {
+    prop: String,
+    x: i8,
+    z: i8,
+    turn: u8,
+}
+fn valid_layout(layout: &[Placement]) -> bool {
+    layout.len() <= 18
+        && layout.iter().all(|item| {
+            (-32..=32).contains(&item.x)
+                && (-14..=7).contains(&item.z)
+                && item.turn < 8
+                && super::props::valid(&item.prop)
+        })
+}
+
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
 struct Studio {
@@ -45,14 +64,17 @@ struct Studio {
     until: u64,
     revision: u64,
     strokes: Vec<Stroke>,
+    #[serde(default)]
+    layout: Vec<Placement>,
 }
 
 impl Studio {
     fn valid(&self) -> bool {
         self.revision < (1u64 << 53)
             && valid_art(&self.strokes)
+            && valid_layout(&self.layout)
             && if self.until == 0 {
-                self.key.is_empty() && self.strokes.is_empty()
+                self.key.is_empty() && self.strokes.is_empty() && self.layout.is_empty()
             } else {
                 valid_key(&self.key)
             }
@@ -84,6 +106,11 @@ enum Op {
         id: u8,
         revision: u64,
         strokes: Vec<Stroke>,
+    },
+    Furnish {
+        id: u8,
+        revision: u64,
+        layout: Vec<Placement>,
     },
     Release {
         id: u8,
@@ -190,9 +217,11 @@ impl Studios {
                     .collect();
                 return Ok((json!({"now":now,"rooms":list}), None));
             }
-            Op::Rent { id } | Op::Open { id } | Op::Paint { id, .. } | Op::Release { id, .. } => {
-                *id
-            }
+            Op::Rent { id }
+            | Op::Open { id }
+            | Op::Paint { id, .. }
+            | Op::Furnish { id, .. }
+            | Op::Release { id, .. } => *id,
         };
         if !valid_id(id) {
             return Err("invalid_room");
@@ -216,6 +245,7 @@ impl Studios {
                     until: now + HOUR,
                     revision: current.revision + 1,
                     strokes: vec![],
+                    layout: vec![],
                 })
             }
             Op::Paint {
@@ -235,6 +265,25 @@ impl Studios {
                     until: current.until,
                     revision: revision + 1,
                     strokes,
+                    layout: current.layout.clone(),
+                })
+            }
+            Op::Furnish {
+                revision, layout, ..
+            } => {
+                if !mine {
+                    return Err("not_renter");
+                }
+                if current.revision != revision {
+                    return Err("conflict");
+                }
+                if !valid_layout(&layout) {
+                    return Err("invalid_layout");
+                }
+                Some(Studio {
+                    layout,
+                    revision: revision + 1,
+                    ..current.clone()
                 })
             }
             Op::Release { revision, .. } => {
@@ -259,7 +308,7 @@ impl Studios {
         }
         let room = &rooms[index];
         Ok((
-            json!({"now":now, "room":room.status(id,key), "strokes":room.strokes}),
+            json!({"now":now, "room":room.status(id,key), "strokes":room.strokes,"layout":room.layout}),
             changed.then_some(id),
         ))
     }
@@ -289,6 +338,27 @@ pub(super) async fn handle(
         }
         player.room_id
     };
+    if let Op::Furnish { id, layout, .. } = &input.action {
+        if membership != Some(PresenceRoom::Planet(*id)) || !valid_layout(layout) {
+            let _ = ack.send(&json!({"error":"invalid_layout"}));
+            return;
+        }
+        let socket = s.id.to_string();
+        if !super::props::allow(
+            &state,
+            &socket,
+            layout.iter().map(|v| v.prop.as_str()).collect(),
+        )
+        .await
+        {
+            let _ = ack.send(&json!({"error":"license_required"}));
+            return;
+        }
+        if state.room_of(&socket).await != membership {
+            let _ = ack.send(&json!({"error":"wrong_room"}));
+            return;
+        }
+    }
     match studios
         .apply(&input.key, input.action, membership, now_millis())
         .await

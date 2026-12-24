@@ -46,16 +46,23 @@ The full site uses twelve separate `1/planet/<1..12>` presence channels.
 A planet number is a demo slot, independent of the numbered NFT spaces.
 The `planet request` event accepts `{key, action}` with a browser-local
 random 128-bit bearer key. Never include it in a link or log the request.
-List and rent work from the gallery. Open, paint and release require
-membership in the studio. The last two also require the renter's key
-and the exact wall revision. Visitors receive a `planet changed` notice
-and request a fresh wall. No wallet, registry or payment operations are involved.
+List and rent work from the gallery. Open, paint, furnish and release
+require membership in the studio. Writes require the renter's key and
+the exact room revision. Visitors receive a `planet changed` notice
+and request the saved wall and layout. A studio fits 18 pieces.
+
+The server pins approved models in `src/realtime/room-props.json`.
+Free items work without an account or Registry. On saves with priced
+pieces, both studio and regular room paths require active grants from
+`POST /v1/account/space/props` for the same account, ID and file hash.
+Apply Registry migration `202612250001_space_props.sql` before enabling
+priced inventory. This endpoint only reads rights. It cannot take payment.
 
 One active rental per browser key lasts one hour. Artwork is public to
 visitors and limited to 256 strokes and 8,192 points. Studio records under
-`DATA_DIR/planet-demos/` contain private keys as well as the artwork.
+`DATA_DIR/planet-demos/` contain private keys, layouts and artwork.
 Keep this directory private. Restarting the single server preserves leases.
-Release or expiry clears the art and key. Expired records are swept once
+Release or expiry clears the art, furniture and key. Expired records are swept once
 per minute and checked on every request.
 
 ## Public Sandbox

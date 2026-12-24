@@ -244,7 +244,11 @@ pub fn validate_room_state(state: &RoomProgramState) -> Result<(), ValidationErr
             }
         }
         if let Some(url) = &o.model_data_url {
-            if !allowed_model(url) {
+            if let Some(prop) = url.strip_prefix("ekza:prop:") {
+                if o.kind != "model" || !super::props::valid(prop) {
+                    return Err(err("unknown Hub prop"));
+                }
+            } else if !allowed_model(url) {
                 return Err(err("model must be https:// or ipfs:// (no inline data)"));
             }
         }

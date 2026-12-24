@@ -331,7 +331,7 @@ async fn map_request(
     account_request(state, id, endpoint, data).await
 }
 
-async fn account_request(
+pub(super) async fn account_request(
     state: &ClientsState,
     id: &str,
     endpoint: &'static str,
@@ -363,6 +363,7 @@ async fn account_request(
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum Request {
     Catalogue,
+    SpaceProps,
     SpaceWardrobe {
         operation: WardrobeOperation,
     },
@@ -481,6 +482,7 @@ async fn execute(state: &ClientsState, id: &str, req: Request) -> Result<Value> 
         Request::SpaceWorld { operation } => {
             map_request(state, id, operation, MapKind::World).await
         }
+        Request::SpaceProps => Ok(json!({"owned": super::props::library(state,id).await?})),
         Request::Catalogue => Ok(json!({"items":registry.catalogue(false).await?})),
         Request::Device => {
             let v = registry
