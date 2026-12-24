@@ -63,13 +63,49 @@ struct ClientsState {
     guest_rooms: Option<Arc<BTreeMap<u32, u64>>>,
 }
 
+/// A world has its own roster and movement stream. Only the main space
+/// participates in room programs, storage and ownership checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresenceRoom {
+    Space(u32),
+    World(u32, u8),
+}
+
+impl PresenceRoom {
+    fn parse(raw: &str) -> Option<Self> {
+        let (base, slot) = match raw.split_once("/world/") {
+            Some((base, slot @ ("1" | "2" | "3"))) => (base, Some(slot.parse().ok()?)),
+            Some(_) => return None,
+            None => (raw, None),
+        };
+        let id = base.trim().parse::<u32>().ok()?;
+        if id == 0 {
+            return None;
+        }
+        match slot {
+            Some(slot) if base == id.to_string() => Some(Self::World(id, slot)),
+            Some(_) => None,
+            None => Some(Self::Space(id)),
+        }
+    }
+}
+
+impl std::fmt::Display for PresenceRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Space(id) => write!(f, "{id}"),
+            Self::World(id, slot) => write!(f, "{id}/world/{slot}"),
+        }
+    }
+}
+
 struct ClientRecord {
     info: ClientInfo,
     /// Private presence handle for reconnects. Space creates one per tab.
     /// It is deliberately never included in outbound presence payloads.
     presence_token: Option<String>,
     motion: Option<Motion>,
-    room_id: Option<u32>,
+    room_id: Option<PresenceRoom>,
     latest_claim_id: u64,
     last_client_move_seq: u64,
     server_move_seq: u64,
@@ -202,7 +238,7 @@ impl ClientsState {
         id: &str,
         pubkey_b58: &str,
         signature_b58: &str,
-    ) -> Result<(Pubkey, Option<u32>), auth::AuthError> {
+    ) -> Result<(Pubkey, Option<PresenceRoom>), auth::AuthError> {
         let mut guard = self.inner.write().await;
         let rec = guard.get_mut(id).ok_or(auth::AuthError::Mismatch)?;
         let wallet = auth::verify(pubkey_b58, signature_b58, &rec.nonce)?;
@@ -221,7 +257,7 @@ impl ClientsState {
         &self,
         id: &str,
         data: UserDataPayload,
-    ) -> Option<(ClientInfo, Option<u32>, Vec<String>)> {
+    ) -> Option<(ClientInfo, Option<PresenceRoom>, Vec<String>)> {
         let mut guard = self.inner.write().await;
         let data = if self.guest_rooms.is_some() {
             guest::profile(data)
@@ -302,10 +338,10 @@ impl ClientsState {
     async fn set_room(
         &self,
         id: &str,
-        room_id: u32,
+        room_id: PresenceRoom,
         presence_token: Option<String>,
         claim_id: Option<u64>,
-    ) -> Option<(Option<u32>, ClientInfo, Vec<String>)> {
+    ) -> Option<(Option<PresenceRoom>, ClientInfo, Vec<String>)> {
         let mut guard = self.inner.write().await;
         let (previous_room, info, presence_token) = {
             // See `update_user_data`: a disconnected socket must stay gone.
@@ -322,6 +358,13 @@ impl ClientsState {
             }
             let previous_room = entry.room_id.replace(room_id);
             if previous_room != Some(room_id) {
+                // Never carry a coordinate from a different scene into the initial roster.
+                entry.info.position = match room_id {
+                    PresenceRoom::Space(_) => vec![0.0; 3],
+                    // Wait for the first actual pose before rendering a world visitor.
+                    PresenceRoom::World(_, _) => Vec::new(),
+                };
+                entry.info.rotation = 0.0;
                 entry.last_client_move_seq = 0;
                 entry.server_move_seq = 0;
             }
@@ -336,18 +379,23 @@ impl ClientsState {
         Some((previous_room, info, superseded))
     }
 
-    async fn room_of(&self, id: &str) -> Option<u32> {
+    async fn room_of(&self, id: &str) -> Option<PresenceRoom> {
         self.inner.read().await.get(id).and_then(|rec| rec.room_id)
     }
 
-    async fn take_current_room(&self, id: &str) -> Option<u32> {
+    async fn take_current_room(&self, id: &str) -> Option<PresenceRoom> {
         let mut guard = self.inner.write().await;
         let entry = guard.get_mut(id)?;
         entry.motion = None;
         entry.room_id.take()
     }
 
-    async fn clear_room(&self, id: &str, room_id: u32, claim_id: Option<u64>) -> Option<u32> {
+    async fn clear_room(
+        &self,
+        id: &str,
+        room_id: PresenceRoom,
+        claim_id: Option<u64>,
+    ) -> Option<PresenceRoom> {
         let mut guard = self.inner.write().await;
         let entry = guard.get_mut(id)?;
         let claim_is_current = match claim_id {
@@ -370,7 +418,7 @@ impl ClientsState {
         position: [f32; 3],
         rotation: f32,
         client_seq: Option<u64>,
-    ) -> Option<(ClientInfo, u32, u64)> {
+    ) -> Option<(ClientInfo, PresenceRoom, u64)> {
         let mut guard = self.inner.write().await;
         let entry = guard.get_mut(id)?;
         let room_id = entry.room_id?;
@@ -387,12 +435,12 @@ impl ClientsState {
         Some((entry.info.clone(), room_id, entry.server_move_seq))
     }
 
-    async fn remove(&self, id: &str) -> Option<u32> {
+    async fn remove(&self, id: &str) -> Option<PresenceRoom> {
         let mut guard = self.inner.write().await;
         guard.remove(id).and_then(|rec| rec.room_id)
     }
 
-    async fn snapshot_room(&self, room_id: u32) -> HashMap<String, ClientInfo> {
+    async fn snapshot_room(&self, room_id: PresenceRoom) -> HashMap<String, ClientInfo> {
         let guard = self.inner.read().await;
         guard
             .iter()
@@ -401,7 +449,7 @@ impl ClientsState {
             .collect()
     }
 
-    async fn get_with_room(&self, id: &str) -> Option<(ClientInfo, Option<u32>)> {
+    async fn get_with_room(&self, id: &str) -> Option<(ClientInfo, Option<PresenceRoom>)> {
         let guard = self.inner.read().await;
         guard.get(id).map(|rec| (rec.info.clone(), rec.room_id))
     }
@@ -413,8 +461,31 @@ impl ClientsState {
     // ------------------------------------------------------------ rooms
 
     /// Validate a client-supplied room id against on-chain supply.
+    async fn parse_presence_room(&self, raw: &str) -> Result<PresenceRoom, RoomErrorCode> {
+        let room = PresenceRoom::parse(raw).ok_or(RoomErrorCode::InvalidRoom)?;
+        match room {
+            PresenceRoom::Space(id) => {
+                self.validate_room_id(id, raw).await?;
+                self.ensure_room_loaded(id).await?;
+            }
+            PresenceRoom::World(id, _) => {
+                // The restricted guest service serves only reviewed spaces.
+                if self.guest_rooms.is_some() {
+                    return Err(RoomErrorCode::InvalidRoom);
+                }
+                self.validate_room_id(id, raw).await?;
+            }
+        }
+        Ok(room)
+    }
+
     async fn parse_room_id(&self, raw: &str) -> Result<u32, RoomErrorCode> {
         let id: u32 = raw.trim().parse().map_err(|_| RoomErrorCode::InvalidRoom)?;
+        self.validate_room_id(id, raw).await?;
+        Ok(id)
+    }
+
+    async fn validate_room_id(&self, id: u32, raw: &str) -> Result<(), RoomErrorCode> {
         if id == 0
             || self
                 .guest_rooms
@@ -431,7 +502,7 @@ impl ClientsState {
         if id > config.total_spaces {
             return Err(RoomErrorCode::InvalidRoom);
         }
-        Ok(id)
+        Ok(())
     }
 
     /// Only a missing file represents a new room. A failed read must remain
@@ -562,7 +633,7 @@ impl ClientsState {
         target: [f32; 3],
         speed: f32,
         rotation: Option<f32>,
-    ) -> Option<u32> {
+    ) -> Option<PresenceRoom> {
         let mut guard = self.inner.write().await;
         let entry = guard.get_mut(id)?;
         let room_id = entry.room_id?;
@@ -573,7 +644,7 @@ impl ClientsState {
         Some(room_id)
     }
 
-    async fn tick_motions(&self, dt_secs: f32) -> Vec<(u32, MoveBroadcast)> {
+    async fn tick_motions(&self, dt_secs: f32) -> Vec<(PresenceRoom, MoveBroadcast)> {
         let mut out = Vec::new();
         let mut guard = self.inner.write().await;
 
@@ -999,7 +1070,7 @@ async fn on_auth(s: SocketRef, state: State<ClientsState>, TryData(payload): Try
                     error: None,
                 },
             );
-            if let Some(room_id) = room_id {
+            if let Some(PresenceRoom::Space(room_id)) = room_id {
                 // Ownership lookup may be slow. Resolve it without blocking
                 // all presence transitions, then revalidate the room while a
                 // read guard keeps the access + presence broadcasts ordered
@@ -1009,7 +1080,7 @@ async fn on_auth(s: SocketRef, state: State<ClientsState>, TryData(payload): Try
                 let Some((info, Some(current_room))) = state.get_with_room(&id).await else {
                     return;
                 };
-                if current_room != room_id {
+                if current_room != PresenceRoom::Space(room_id) {
                     return;
                 }
 
@@ -1317,18 +1388,13 @@ async fn on_join_space(
         emit_room_claim_error(&s, raw, RoomErrorCode::RateLimited, claim_id);
         return;
     }
-    let room_id = match state.parse_room_id(&raw).await {
+    let room_id = match state.parse_presence_room(&raw).await {
         Ok(room_id) => room_id,
         Err(code) => {
             emit_room_claim_error(&s, raw, code, claim_id);
             return;
         }
     };
-    // Do not confirm presence or displace another browser until the room is readable.
-    if let Err(code) = state.ensure_room_loaded(room_id).await {
-        emit_room_claim_error(&s, raw, code, claim_id);
-        return;
-    }
     let presence_transition = state.presence_transition.write().await;
     let socket_room = space_room_name(room_id);
     let Some((previous_room, user_data, superseded)) =
@@ -1376,6 +1442,9 @@ async fn on_join_space(
 
     drop(presence_transition);
 
+    let PresenceRoom::Space(room_id) = room_id else {
+        return;
+    };
     emit_room_snapshot(&s, &state, room_id).await;
 
     let wallet = state.wallet_of(&id).await;
@@ -1389,7 +1458,7 @@ async fn on_leave_space(
 ) {
     let Ok(payload) = payload else { return };
     let (raw, claim_id) = payload.into_parts();
-    let Ok(room_id) = raw.trim().parse::<u32>() else {
+    let Some(room_id) = PresenceRoom::parse(&raw) else {
         return;
     };
     let id = s.id.to_string();
@@ -1451,7 +1520,7 @@ async fn on_request_room_program(
         }
     };
     // Reading a room does not move the client into it; `join-space` does.
-    if state.room_of(&id).await != Some(room_id) {
+    if state.room_of(&id).await != Some(PresenceRoom::Space(room_id)) {
         emit_room_error(
             &s,
             room_id,
@@ -1490,7 +1559,7 @@ async fn on_room_program_update(
             return;
         }
     };
-    if state.room_of(&id).await != Some(room_id) {
+    if state.room_of(&id).await != Some(PresenceRoom::Space(room_id)) {
         emit_room_error(
             &s,
             room_id,
@@ -1597,7 +1666,7 @@ async fn on_disconnect(s: SocketRef, io: SocketIo, state: State<ClientsState>) {
 fn supersede_duplicate_presence(
     clients: &mut HashMap<String, ClientRecord>,
     current_id: &str,
-    room_id: u32,
+    room_id: PresenceRoom,
     presence_token: Option<&str>,
 ) -> Vec<String> {
     let Some(presence_token) = presence_token else {
@@ -1619,7 +1688,7 @@ fn supersede_duplicate_presence(
         .collect()
 }
 
-async fn evict_superseded_presences(io: &SocketIo, room_id: u32, superseded: Vec<String>) {
+async fn evict_superseded_presences(io: &SocketIo, room_id: PresenceRoom, superseded: Vec<String>) {
     if superseded.is_empty() {
         return;
     }
@@ -1639,7 +1708,7 @@ async fn evict_superseded_presences(io: &SocketIo, room_id: u32, superseded: Vec
         }
     }
     for id in superseded {
-        tracing::info!(client_id = %id, room_id, "duplicate browser presence superseded");
+        tracing::info!(client_id = %id, %room_id, "duplicate browser presence superseded");
         if let Err(err) = io.within(socket_room.clone()).emit("delete", &id).await {
             tracing::warn!(?err, "failed to emit delete for superseded presence");
         }
@@ -1676,18 +1745,18 @@ fn sanitize_presence_token(value: Option<&str>) -> Option<String> {
     (valid_length && valid_chars).then(|| value.to_string())
 }
 
-fn space_room_name(room_id: u32) -> String {
+fn space_room_name(room_id: impl std::fmt::Display) -> String {
     format!("space:{room_id}")
 }
 
-fn movement_room(room_id: u32, compact: bool) -> String {
+fn movement_room(room_id: PresenceRoom, compact: bool) -> String {
     let stream = if compact { "pose" } else { "move" };
     format!("space:{room_id}:{stream}")
 }
 
 // All membership transitions hold the presence write lock. Leaving must also
 // remove motion subscriptions, including a displaced browser's old socket.
-fn leave_space_channels(socket: &SocketRef, room_id: u32) {
+fn leave_space_channels(socket: &SocketRef, room_id: PresenceRoom) {
     socket.leave([
         space_room_name(room_id),
         movement_room(room_id, false),
@@ -1698,7 +1767,7 @@ fn leave_space_channels(socket: &SocketRef, room_id: u32) {
 async fn emit_movement(
     io: &SocketIo,
     sender: Option<&SocketRef>,
-    room_id: u32,
+    room_id: PresenceRoom,
     packet: &MoveBroadcast,
 ) {
     if let Err(err) = io
@@ -1947,12 +2016,46 @@ mod tests {
     }
 
     #[test]
+    fn world_presence_uses_distinct_canonical_channels() {
+        let sandbox = PresenceRoom::World(1, 3);
+        assert_eq!(PresenceRoom::parse("1/world/3"), Some(sandbox));
+        assert_eq!(sandbox.to_string(), "1/world/3");
+        for other in [
+            PresenceRoom::Space(1),
+            PresenceRoom::Space(3),
+            PresenceRoom::World(1, 2),
+            PresenceRoom::World(2, 3),
+        ] {
+            assert_ne!(space_room_name(sandbox), space_room_name(other));
+            for compact in [true, false] {
+                assert_ne!(
+                    movement_room(sandbox, compact),
+                    movement_room(other, compact)
+                );
+            }
+        }
+        for invalid in [
+            "0/world/1",
+            "01/world/3",
+            " 1/world/1",
+            "1/world/0",
+            "1/world/4",
+            "1/world/03",
+            "1/world/2/link",
+            "4294967296/world/2",
+            "1/world/3:move",
+        ] {
+            assert_eq!(PresenceRoom::parse(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
     fn newest_socket_supersedes_same_browser_presence_in_room() {
         let token = "01234567-89ab-cdef-0123-456789abcdef";
         let mut clients = HashMap::new();
 
         let mut old_same_room = ClientRecord::new();
-        old_same_room.room_id = Some(1);
+        old_same_room.room_id = Some(PresenceRoom::Space(1));
         old_same_room.presence_token = Some(token.to_string());
         old_same_room.motion = Some(Motion {
             target: [1.0, 0.0, 0.0],
@@ -1961,27 +2064,32 @@ mod tests {
         clients.insert("old".to_string(), old_same_room);
 
         let mut other_browser = ClientRecord::new();
-        other_browser.room_id = Some(1);
+        other_browser.room_id = Some(PresenceRoom::Space(1));
         other_browser.presence_token = Some("fedcba98-7654-3210-fedc-ba9876543210".to_string());
         clients.insert("other".to_string(), other_browser);
 
         let mut same_browser_other_room = ClientRecord::new();
-        same_browser_other_room.room_id = Some(2);
+        same_browser_other_room.room_id = Some(PresenceRoom::Space(2));
         same_browser_other_room.presence_token = Some(token.to_string());
         clients.insert("other-room".to_string(), same_browser_other_room);
 
         let mut current = ClientRecord::new();
-        current.room_id = Some(1);
+        current.room_id = Some(PresenceRoom::Space(1));
         current.presence_token = Some(token.to_string());
         clients.insert("current".to_string(), current);
 
-        let superseded = supersede_duplicate_presence(&mut clients, "current", 1, Some(token));
+        let superseded = supersede_duplicate_presence(
+            &mut clients,
+            "current",
+            PresenceRoom::Space(1),
+            Some(token),
+        );
 
         assert_eq!(superseded, vec!["old"]);
         assert_eq!(clients["old"].room_id, None);
         assert!(clients["old"].motion.is_none());
-        assert_eq!(clients["current"].room_id, Some(1));
-        assert_eq!(clients["other"].room_id, Some(1));
-        assert_eq!(clients["other-room"].room_id, Some(2));
+        assert_eq!(clients["current"].room_id, Some(PresenceRoom::Space(1)));
+        assert_eq!(clients["other"].room_id, Some(PresenceRoom::Space(1)));
+        assert_eq!(clients["other-room"].room_id, Some(PresenceRoom::Space(2)));
     }
 }
