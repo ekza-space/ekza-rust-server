@@ -3,6 +3,8 @@
 Realtime backend for [space.ekza.io](https://space.ekza.io): presence, movement,
 chat and per-space room state over Socket.IO (axum + socketioxide).
 
+[Командные мини-игры, узлы Socket.IO и хранилища](docs/arena.md)
+
 ## Trust model
 
 | Concern | Rule |

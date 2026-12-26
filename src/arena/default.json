@@ -1,0 +1,11 @@
+{
+  "node": "main",
+  "games": {
+    "nightshift": {
+      "program": "nightshift-v1",
+      "nodes": { "main": "local" },
+      "capacity": 64,
+      "storage": { "database": "nightshift", "tables": ["matches", "daily"] }
+    }
+  }
+}

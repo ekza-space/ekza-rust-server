@@ -1,4 +1,5 @@
 pub mod app;
+pub mod arena;
 pub mod auth;
 pub mod chain;
 pub mod config;

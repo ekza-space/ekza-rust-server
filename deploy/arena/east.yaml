@@ -1,0 +1,103 @@
+# A distinct node ID, origin, Service and volume per process.
+# Set a real image and expose the Service over TLS with WebSocket upgrades.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: arena-east-config
+data:
+  arena.json: |
+    {
+      "node": "east",
+      "games": {
+        "nightshift": {
+          "program": "nightshift-v1",
+          "capacity": 64,
+          "nodes": { "east": "local" },
+          "storage": { "database": "nightshift", "tables": ["matches", "daily"] }
+        }
+      }
+    }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: arena-east-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: arena-east
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: arena-east}
+  template:
+    metadata:
+      labels: {app: arena-east}
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: arena
+          image: registry.example.com/ekza/arena:nightshift-v1
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          env:
+            - name: ARENA_CONFIG
+              value: /etc/arena/arena.json
+            - name: CORS_ALLOWED_ORIGINS
+              value: https://space.ekza.io
+          ports:
+            - name: http
+              containerPort: 3001
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 15
+          volumeMounts:
+            - name: config
+              mountPath: /etc/arena
+              readOnly: true
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: config
+          configMap:
+            name: arena-east-config
+        - name: data
+          persistentVolumeClaim:
+            claimName: arena-east-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: arena-east
+spec:
+  selector: {app: arena-east}
+  ports:
+    - name: http
+      port: 3001
+      targetPort: http

@@ -1018,6 +1018,9 @@ pub async fn build_layer(
         .max_payload(MAX_PAYLOAD_BYTES)
         .build_layer();
     if state.guest_rooms.is_none() {
+        if let Err(error) = crate::arena::mount(&io, &config.data_dir) {
+            tracing::error!(%error, "arena unavailable");
+        }
         chess::register(&io);
         club.start_screenings();
         duel::register(&io);

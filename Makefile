@@ -1,5 +1,5 @@
 .PHONY: help check check-agents fmt clippy server bridge bot kill restart \
-	stage-static linux-release docker-image docker-run docker-save deploy deploy-image deploy-binary deploy-status deploy-logs
+	stage-static linux-release arena-linux-release docker-image docker-run docker-save deploy deploy-image deploy-binary deploy-status deploy-logs
 
 HOST ?= 127.0.0.1
 PORT ?= 3001
@@ -49,6 +49,7 @@ help:
 	@echo "  make bridge       - run agent_bridge (EKZA_URL/BRIDGE_BIND)"
 	@echo "  make bot          - run agent_bot (BRIDGE_URL, reads .env)"
 	@echo "  make stage-static - copy FRONTEND_DIST into ./build for Docker static serving"
+	@echo "  make arena-linux-release - build the standalone arena worker and operator CLI"
 	@echo "  make linux-release - build static Linux release binary into DIST_BIN"
 	@echo "  make docker-image - package DIST_BIN into Alpine image for IMAGE_PLATFORM"
 	@echo "  make docker-run   - run image locally on PORT"
@@ -110,6 +111,12 @@ stage-static:
 		mkdir -p build; \
 		printf '%s\n' '<!doctype html><title>Ekza Server</title><h1>Ekza Server</h1>' > build/index.html; \
 	fi
+
+arena-linux-release:
+	rustup target add $(LINUX_TARGET)
+	RUSTFLAGS="$(LINUX_RUSTFLAGS)" cargo build --locked --release --bin arena_node --target $(LINUX_TARGET)
+	@mkdir -p "$(DIST_DIR)"
+	install -m 755 "target/$(LINUX_TARGET)/release/arena_node" "$(DIST_DIR)/arena-node-linux-amd64"
 
 linux-release:
 	rustup target add $(LINUX_TARGET)
