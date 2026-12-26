@@ -26,6 +26,7 @@ solana-pubkey = { version = "2.4", default-features = false, features = ["std", 
 base64 = "0.22"
 cozy-chess = "0.3.4"
 subtle = "2.6.1"
+rusqlite = { version = "0.37", features = ["bundled"] }
 
 [dev-dependencies]
 tempfile = "3"

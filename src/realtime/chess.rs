@@ -1,10 +1,15 @@
-//! Ephemeral public chess tables. Only the server assigns seats and makes moves.
-//! A table ends when a seated player disconnects. No wallet or persistent room data.
+//! Spectators and museum guests need no account. A rated seat always belongs
+//! to the Ekza account verified on the same connection's main namespace.
+mod league;
+mod museum;
+use super::ClientsState;
 use crate::limits::TokenBucket;
 use cozy_chess::{
     util::{display_uci_move, parse_uci_move},
     BitBoard, Board, Color, GameStatus, Piece,
 };
+use league::League;
+use museum::Screenings;
 use serde::{Deserialize, Serialize};
 use socketioxide::{
     extract::{SocketRef, State, TryData},
@@ -12,28 +17,74 @@ use socketioxide::{
     SocketIo,
 };
 use std::sync::{Arc, Mutex};
-use tokio::sync::Mutex as AsyncMutex;
 
 const NS: &str = "/chess";
 const LIMIT: usize = 24;
 type Error = &'static str;
 
 #[derive(Clone, Default)]
-pub(super) struct Club(Arc<AsyncMutex<Room>>);
+pub(super) struct Club {
+    room: Arc<Mutex<Room>>,
+    clients: Option<ClientsState>,
+    screens: Arc<Mutex<Screenings>>,
+}
+impl Club {
+    pub fn open(clients: ClientsState, root: &str) -> std::io::Result<Self> {
+        let db = League::open(std::path::Path::new(root)).map_err(std::io::Error::other)?;
+        Ok(Self {
+            clients: Some(clients),
+            room: Arc::new(Mutex::new(Room {
+                db: Some(db),
+                ..Room::default()
+            })),
+            ..Self::default()
+        })
+    }
+    async fn identity(&self, id: &str) -> Option<Player> {
+        let clients = self.clients.as_ref()?.inner.read().await;
+        let rec = clients.get(id)?;
+        rec.ekza.token.as_ref()?;
+        let account = &rec.ekza.session.as_ref()?["account"];
+        Some(Player {
+            id: id.to_owned(),
+            account: account["id"].as_str()?.to_owned(),
+            name: account["username"].as_str()?.to_owned(),
+        })
+    }
+    async fn run<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Room) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let room = self.room.clone();
+        tokio::task::spawn_blocking(move || job(&mut *room.lock().map_err(|_| "storage")?))
+            .await
+            .map_err(|_| "storage")?
+    }
+}
+fn storage(e: rusqlite::Error) -> Error {
+    tracing::error!(%e,"chess archive");
+    "storage"
+}
 #[derive(Default)]
 struct Room {
     revision: u64,
     next_id: u64,
     tables: Vec<Table>,
+    db: Option<League>,
 }
 
 #[derive(Clone, Serialize)]
 struct Player {
+    #[serde(skip)]
+    account: String,
     id: String,
     name: String,
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Table {
+    moves: Vec<String>,
+    game: Option<i64>,
+    delta: Option<i32>,
     id: u64,
     white: Option<Player>,
     black: Option<Player>,
@@ -52,6 +103,8 @@ struct Snapshot {
 }
 #[derive(Serialize)]
 struct Position {
+    game: Option<i64>,
+    delta: Option<i32>,
     id: u64,
     white: Option<Player>,
     black: Option<Player>,
@@ -64,7 +117,7 @@ struct Position {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum Action {
-    Sit { table: u64, name: String },
+    Sit { table: u64 },
     Move { table: u64, ply: u32, uci: String },
     Leave { table: u64 },
     Resign { table: u64 },
@@ -115,6 +168,7 @@ impl Table {
         let previous = self.board.clone();
         self.board.try_play(mv).map_err(|_| "illegal")?;
         self.ply += 1;
+        self.moves.push(uci.clone());
         self.last = Some(uci);
         // No position before a pawn move/capture can repeat. The 50-move
         // rule bounds this history to 100 half-moves.
@@ -155,6 +209,8 @@ impl Room {
                 .tables
                 .iter()
                 .map(|t| Position {
+                    game: t.game,
+                    delta: t.delta,
                     id: t.id,
                     white: t.white.clone(),
                     black: t.black.clone(),
@@ -173,7 +229,19 @@ impl Room {
             .find(|t| table.is_none_or(|n| n == t.id) && t.side(id).is_some())
             .ok_or("seat")?;
         let side = t.side(id).ok_or("seat")?;
-        t.concede(side);
+        if t.playing() {
+            t.concede(side);
+            if let Some(db) = self.db.as_mut() {
+                // A disconnected seat must be released even if the disk is unavailable.
+                match db.record(t) {
+                    Ok(d) => t.delta = d,
+                    Err(e) => {
+                        storage(e);
+                        t.result = Some("interrupted");
+                    }
+                }
+            }
+        }
         if side == Color::White {
             t.white = None
         } else {
@@ -183,29 +251,31 @@ impl Room {
             .retain(|t| t.white.is_some() || t.black.is_some());
         Ok(())
     }
-    fn act(&mut self, id: &str, action: Action) -> Result<(), Error> {
+    fn act(&mut self, player: Player, action: Action) -> Result<(), Error> {
+        let id = player.id.clone();
+        if self
+            .tables
+            .iter()
+            .flat_map(|t| [t.white.as_ref(), t.black.as_ref()])
+            .flatten()
+            .any(|p| p.id == id && p.account != player.account)
+        {
+            return Err("auth");
+        }
         match action {
-            Action::Sit { table, name } => {
-                if self.tables.iter().any(|t| t.side(id).is_some()) {
+            Action::Sit { table } => {
+                if self.tables.iter().any(|t| t.side(&id).is_some()) {
                     return Err("seat");
                 }
-                let name: String = name
-                    .trim()
-                    .chars()
-                    .filter(|c| {
-                        !c.is_control()
-                            && !matches!(*c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
-                    })
-                    .take(18)
-                    .collect();
-                let player = Some(Player {
-                    id: id.to_owned(),
-                    name: if name.is_empty() {
-                        "Гость".to_string()
-                    } else {
-                        name
-                    },
-                });
+                if self
+                    .tables
+                    .iter()
+                    .flat_map(|t| [t.white.as_ref(), t.black.as_ref()])
+                    .flatten()
+                    .any(|p| p.account == player.account)
+                {
+                    return Err("duplicate");
+                }
                 if table == 0 {
                     if self.tables.len() >= LIMIT {
                         return Err("full");
@@ -213,7 +283,7 @@ impl Room {
                     self.next_id += 1;
                     self.tables.push(Table {
                         id: self.next_id,
-                        white: player,
+                        white: Some(player),
                         ..Table::default()
                     });
                 } else {
@@ -222,7 +292,13 @@ impl Room {
                         .iter_mut()
                         .find(|t| t.id == table && t.result.is_none() && t.black.is_none())
                         .ok_or("occupied")?;
-                    t.black = player;
+                    if let Some(db) = self.db.as_mut() {
+                        t.game = Some(
+                            db.begin(t.white.as_ref().ok_or("seat")?, &player)
+                                .map_err(storage)?,
+                        );
+                    }
+                    t.black = Some(player);
                 }
             }
             Action::Move { table, ply, uci } => {
@@ -231,16 +307,25 @@ impl Room {
                     .iter_mut()
                     .find(|t| t.id == table)
                     .ok_or("seat")?;
-                t.play(t.side(id).ok_or("seat")?, ply, uci)?;
+                let previous = t.clone();
+                t.play(t.side(&id).ok_or("seat")?, ply, uci)?;
+                if let Err(e) = save(&mut self.db, t) {
+                    *t = previous;
+                    return Err(e);
+                }
             }
-            Action::Leave { table } => self.leave(id, Some(table))?,
+            Action::Leave { table } => self.leave(&id, Some(table))?,
             Action::Resign { table } => {
                 let t = self
                     .tables
                     .iter_mut()
                     .find(|t| t.id == table && t.playing())
                     .ok_or("seat")?;
-                t.concede(t.side(id).ok_or("seat")?);
+                t.concede(t.side(&id).ok_or("seat")?);
+                if let Err(e) = save(&mut self.db, t) {
+                    t.result = None;
+                    return Err(e);
+                }
             }
         }
         Ok(())
@@ -250,10 +335,24 @@ impl Room {
 pub(super) fn register(io: &SocketIo) {
     io.ns(NS, connected.with(prepare));
 }
+fn save(db: &mut Option<League>, table: &mut Table) -> Result<(), Error> {
+    if let Some(db) = db.as_mut() {
+        table.delta = db.record(table).map_err(storage)?;
+    }
+    Ok(())
+}
 async fn connected(s: SocketRef, State(club): State<Club>) {
-    let _ = s.emit("club", &club.0.lock().await.snapshot());
+    if let Ok(snapshot) = club.run(|r| Ok(r.snapshot())).await {
+        let _ = s.emit("club", &snapshot);
+    }
+}
+async fn broadcast(io: SocketIo, snapshot: Snapshot) {
+    if let Some(ns) = io.of(NS) {
+        let _ = ns.emit("club", &snapshot).await;
+    }
 }
 async fn prepare(s: SocketRef) -> Result<(), Error> {
+    museum::listen(&s);
     let quota = Arc::new(Mutex::new(TokenBucket::new(12, 4.0)));
     s.on(
         "act",
@@ -263,41 +362,52 @@ async fn prepare(s: SocketRef) -> Result<(), Error> {
               TryData(action): TryData<Action>| {
             let allowed = quota.lock().is_ok_and(|mut q| q.try_take());
             async move {
-                if !allowed {
-                    let _ = s.emit("reject", &"rate");
-                    return;
+                let outcome = async {
+                    if !allowed {
+                        return Err("rate");
+                    }
+                    let action = action.map_err(|_| "request")?;
+                    let id = s.id.to_string();
+                    let player = club.identity(&id).await;
+                    let active = s.clone();
+                    club.run(move |room| {
+                        if !active.connected() {
+                            return Err("seat");
+                        }
+                        if let Action::Leave { table } = action {
+                            room.leave(&id, Some(table))?;
+                        } else {
+                            room.act(player.ok_or("auth")?, action)?;
+                        }
+                        room.revision += 1;
+                        Ok(room.snapshot())
+                    })
+                    .await
                 }
-                let mut room = club.0.lock().await;
-                if !s.connected() {
-                    return;
-                }
-                if let Err(reason) = action
-                    .map_err(|_| "request")
-                    .and_then(|a| room.act(&s.id.to_string(), a))
-                {
-                    let _ = s.emit("reject", &reason);
-                    return;
-                }
-                room.revision += 1;
-                let snapshot = room.snapshot();
-                drop(room);
-                if let Some(ns) = io.of(NS) {
-                    let _ = ns.emit("club", &snapshot).await;
+                .await;
+                match outcome {
+                    Ok(snapshot) => broadcast(io, snapshot).await,
+                    Err(e) => {
+                        let _ = s.emit("reject", &e);
+                    }
                 }
             }
         },
     );
     s.on_disconnect(
         |s: SocketRef, io: SocketIo, State(club): State<Club>| async move {
-            let mut room = club.0.lock().await;
-            if room.leave(&s.id.to_string(), None).is_err() {
-                return;
+            if let Ok(mut screens) = club.screens.lock() {
+                screens.leave(&s.id.to_string());
             }
-            room.revision += 1;
-            let snapshot = room.snapshot();
-            drop(room);
-            if let Some(ns) = io.of(NS) {
-                let _ = ns.emit("club", &snapshot).await;
+            if let Ok(snapshot) = club
+                .run(move |room| {
+                    room.leave(&s.id.to_string(), None)?;
+                    room.revision += 1;
+                    Ok(room.snapshot())
+                })
+                .await
+            {
+                broadcast(io, snapshot).await;
             }
         },
     );
@@ -307,21 +417,25 @@ async fn prepare(s: SocketRef) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn sit(table: u64) -> Action {
-        Action::Sit {
-            table,
-            name: "Guest".into(),
+    fn user(id: &str) -> Player {
+        Player {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            account: id.to_owned(),
         }
+    }
+    fn sit(table: u64) -> Action {
+        Action::Sit { table }
     }
     fn pair() -> Room {
         let mut r = Room::default();
-        r.act("amy", sit(0)).unwrap();
-        r.act("bob", sit(1)).unwrap();
+        r.act(user("amy"), sit(0)).unwrap();
+        r.act(user("bob"), sit(1)).unwrap();
         r
     }
     fn play(r: &mut Room, id: &str, ply: u32, uci: &str) -> Result<(), Error> {
         r.act(
-            id,
+            user(id),
             Action::Move {
                 table: 1,
                 ply,
@@ -332,9 +446,9 @@ mod tests {
     #[test]
     fn seats_turns_and_positions_are_isolated() {
         let mut r = pair();
-        assert_eq!(r.act("amy", sit(0)), Err("seat"));
-        assert_eq!(r.act("charlie", sit(1)), Err("occupied"));
-        r.act("charlie", sit(0)).unwrap();
+        assert_eq!(r.act(user("amy"), sit(0)), Err("seat"));
+        assert_eq!(r.act(user("charlie"), sit(1)), Err("occupied"));
+        r.act(user("charlie"), sit(0)).unwrap();
         assert_eq!(play(&mut r, "charlie", 0, "e2e4"), Err("seat"));
         assert_eq!(play(&mut r, "bob", 0, "e2e4"), Err("turn"));
         assert_eq!(play(&mut r, "amy", 0, "e2e5"), Err("illegal"));
@@ -343,7 +457,7 @@ mod tests {
         assert_eq!(r.tables[1].ply, 0);
         r.leave("amy", None).unwrap();
         assert_eq!(r.tables[0].result, Some("whiteLeft"));
-        assert_eq!(r.act("d", sit(1)), Err("occupied"));
+        assert_eq!(r.act(user("d"), sit(1)), Err("occupied"));
         r.leave("bob", None).unwrap();
         assert_eq!(r.tables[0].id, 2);
         r.leave("charlie", None).unwrap();
@@ -380,11 +494,11 @@ mod tests {
     fn table_limit_and_promotion() {
         let mut r = Room::default();
         for i in 0..LIMIT {
-            r.act(&i.to_string(), sit(0)).unwrap()
+            r.act(user(&i.to_string()), sit(0)).unwrap()
         }
-        assert_eq!(r.act("last", sit(0)), Err("full"));
+        assert_eq!(r.act(user("last"), sit(0)), Err("full"));
         r.leave("0", None).unwrap();
-        r.act("last", sit(0)).unwrap();
+        r.act(user("last"), sit(0)).unwrap();
         let mut r = pair();
         r.tables[0].board = "8/P6k/8/8/8/8/2K5/8 w - - 0 1".parse().unwrap();
         assert!(play(&mut r, "amy", 0, "a7a8").is_err());

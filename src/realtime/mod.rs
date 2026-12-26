@@ -10,7 +10,7 @@
 //! - Writes are optimistic-concurrency: the client echoes the `serverRevision`
 //!   it last saw; a mismatch is rejected with the current state.
 //! - Every applied room state write is persisted before it is broadcast.
-//! - Games in the /chess and /towers namespaces are ephemeral.
+//! - Ranked chess has durable games. Towers and museum screenings are ephemeral.
 
 mod chess;
 mod duel;
@@ -84,7 +84,7 @@ enum PresenceRoom {
 impl PresenceRoom {
     fn parse(raw: &str) -> Option<Self> {
         if let Some(room) = raw.strip_prefix("1/academy/") {
-            return ["math", "piano", "chess"]
+            return ["math", "piano", "chess", "museum"]
                 .into_iter()
                 .find(|key| *key == room)
                 .map(Self::Academy);
@@ -1005,15 +1005,21 @@ pub async fn build_layer(
         let store = RoomStore::open_planets(&config.data_dir).await?;
         state.planets = Some(planets::Studios::start(store));
     }
+    let club = if state.guest_rooms.is_none() {
+        chess::Club::open(state.clone(), &config.data_dir)?
+    } else {
+        chess::Club::default()
+    };
     let (layer, io) = SocketIo::builder()
         .req_path(config.socket_path())
         .with_state(state.clone())
-        .with_state(chess::Club::default())
+        .with_state(club.clone())
         .with_state(duel::Arenas::default())
         .max_payload(MAX_PAYLOAD_BYTES)
         .build_layer();
     if state.guest_rooms.is_none() {
         chess::register(&io);
+        club.start_screenings();
         duel::register(&io);
         ekza::start_refresh(io.clone(), state.clone());
         start_motion_loop(io.clone(), state);
@@ -1023,8 +1029,10 @@ pub async fn build_layer(
 
 /// Dedicated chess-only preview. No account, storage or RPC dependencies.
 pub fn chess_layer() -> SocketIoLayer {
+    let club = chess::Club::default();
+    club.start_screenings();
     let (layer, io) = SocketIo::builder()
-        .with_state(chess::Club::default())
+        .with_state(club)
         .max_payload(4096)
         .build_layer();
     chess::register(&io);
@@ -2095,7 +2103,7 @@ mod tests {
 
     #[test]
     fn academy_rosters_have_exact_room_names() {
-        for name in ["math", "piano", "chess"] {
+        for name in ["math", "piano", "chess", "museum"] {
             let channel = format!("1/academy/{name}");
             let room = PresenceRoom::parse(&channel).unwrap();
             assert_eq!(room, PresenceRoom::Academy(name));

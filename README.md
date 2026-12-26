@@ -8,7 +8,7 @@ chat and per-space room state over Socket.IO (axum + socketioxide).
 | Concern | Rule |
 |---|---|
 | Identity | Wallet signature (`auth`) and separately consented Ekza account session (`ekza request`). Only authorized wallets can edit room programs. Guests can change blocks in the public Sandbox. |
-| Rooms | Space IDs must be in `1..=Config.total_spaces`. The full service also accepts `<spaceId>/world/<1..3>` for separate island rosters and `1/academy/{chess,math,piano}` for Academy visitors. |
+| Rooms | Space IDs must be in `1..=Config.total_spaces`. The full service also accepts `<spaceId>/world/<1..3>` for separate island rosters and `1/academy/{chess,museum,math,piano}` for Academy visitors. |
 | Edits | `room program update` requires the signer to be the **current NFT holder** of that space, an on-chain **editor** (only while `Space.owner` still equals the holder), or a `MODERATOR_WALLETS` entry. Resolved via RPC, cached `OWNERSHIP_CACHE_SECS`. |
 | Concurrency | Client echoes the `serverRevision` it last saw; mismatch → `rejected: "stale_revision"` with the current state. |
 | Durability | Every applied update is written to `DATA_DIR/rooms/<id>.json` (atomic rename) **before** broadcast. Survives restarts. |
@@ -229,15 +229,15 @@ See `../core/docs/space-account-migration.md` for the coordinated release sequen
 
 ## Academy presence
 
-The full server accepts `1/academy/chess`, `1/academy/math` and
+The full server accepts `1/academy/chess`, `1/academy/museum`, `1/academy/math` and
 `1/academy/piano` as separate Space 1 rosters. These rooms have no room
 program or editor. Core uses its normal profile and presence events to
 join, update avatars and leave. The lecture and piano share only presence.
-Guest-only servers reject all three IDs.
+Guest-only servers reject all four IDs.
 
 In Core the chess namespace shares the main transport so the seat ID matches
-the client's presence ID. A standalone connection can still play chess without
-joining an Academy roster. Seat names are never used to look up avatars.
+the client's presence ID. The account session must use this same connection
+for online play. Seat names are never used to look up avatars.
 Run `node scripts/smoke-academy-presence.mjs` from the sibling Core checkout
 after building the debug server.
 
@@ -261,23 +261,44 @@ against the debug server using the same puzzle module as the browser.
 
 ## Chess club
 
-The full server registers a public Socket.IO namespace at `/chess` for the
-Core chess room. Guest-only deployments exclude it. Each connection can
-sit at one table or watch. No wallet, account, chat or room writes are
-involved. Display names do not prove identity.
+The full server registers `/chess` and guest-only deployments exclude it.
+Allow viewing without an account. For seats and moves the server checks the
+Ekza session on the same connection in the main namespace. Configure
+`EKZA_REGISTRY_URL` for sign-in. A single account can hold only one seat.
+The server uses the verified username. Account IDs stay out of public events.
 
 A `club` snapshot contains a monotonically increasing revision, the table
-limit and public positions. Send `act` with `kind: "sit"`, a display `name`
-and a numeric `table` (0 creates a table). For `kind: "move"` send the
-assigned table, current half-move number `ply` and standard `uci` move string.
-The server owns the seats, move validation, positions and results. Clients
-discard older revisions. A rejected request gets a private `reject` code.
-`leave` and `resign` both require the current table id. A disconnect ends
-an active game, and the last departure removes its table. The prototype
-hosts up to 24 games per process. Use a single instance for this room.
+limit and public positions. Send `act` with `kind: "sit"` and numeric `table`
+(0 creates a table). For `kind: "move"` send the assigned table, current
+half-move number `ply` and standard `uci` move string. Clients discard older
+revisions. A rejected request gets a private `reject` code. Use `leave` or
+`resign` with a table ID. A disconnect ends an active game. The last departure
+removes the table. Use one process for the club, which hosts up to 24 games.
 
-For a separate local playtest without other services, export a `--club`
-HTML file with Core and run the standalone binary.
+Keep `DATA_DIR/chess.sqlite3` on a persistent private volume. Use a SQLite
+online backup or copy the closed database with its WAL files. The club saves
+each move and commits the outcome and both Elo updates together. Ratings start
+at 1200 with K=24. Games count after four half-moves, including resignations
+and disconnects. On startup unfinished games become interrupted and unrated.
+The archive lists finished games with at least one move. Its public fields
+include names, date, moves, result and rating change. This database is
+independent of anonymous usage metrics.
+
+The `museum` event accepts these requests.
+
+- `list` with numeric `before` (0 for newest) and boolean `mine` returns
+  `archive` with up to 12 games and the top 50 ranked players. The personal
+  filter requires the same account session as a seat.
+- `record` with a positive `game` returns a public `record` including UCI moves.
+- `create` with `game` and `ply` starts a screening. Negative game IDs select
+  one of the five bundled Chess Pocket games. `join` takes the invitation
+  `code`. Only the first member can `seek` with `code`, `ply` and `playing`.
+  Each `screen` update contains the server position and member order. On
+  `exit` or disconnect the next member takes over. The last departure
+  discards the screening. Limits are 12 people per screening and 256 groups.
+
+The standalone binary supports group screenings of bundled games and local
+play on one device. Use the full service for online matches and the archive.
 
 ```sh
 (cd ../core && node scripts/academy-preview.mjs dist/club/index.html --club)
