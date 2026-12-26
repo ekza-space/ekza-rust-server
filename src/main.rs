@@ -23,7 +23,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     // Layer order (outermost first): origin guard → CORS → socket.io → REST/static.
     // CORS must wrap the socket service or `/socket.io` polling gets no headers.
+    let (pulse, worker) = server::pulse::routes(&config.data_dir)?;
     let app = app::build_app(state, &config)
+        .merge(pulse)
         .layer(socket_layer)
         .layer(app::cors_layer(&config))
         .layer(OriginGuardLayer::new(Arc::new(config.clone())));
@@ -42,6 +44,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    if let Some(worker) = worker {
+        worker.shutdown();
+    }
 
     Ok(())
 }

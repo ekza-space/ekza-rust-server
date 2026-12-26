@@ -288,3 +288,27 @@ Open `http://127.0.0.1:3001/` in two tabs. For two devices on a trusted LAN,
 supply the host's private IPv4 address and open that exact address on both
 devices. This HTTP demo serves the chosen file and the club alone. Use the
 regular server with its HTTPS deployment for public testing.
+
+## Optional anonymous usage metrics
+
+Set `EKZA_PULSE_KEY_FILE` to an absolute path to a read-only file containing
+32 random bytes encoded as 64 hex digits. Generate it with `openssl rand -hex 32`
+and restrict the file to the server user. Keep it outside the static and data
+directories. Omit the variable on guest servers and development environments
+to disable both routes. Rotate the key by replacing the file and restarting.
+
+- `POST /api/v1/pulse/visit` accepts a JSON heartbeat from the hosted client.
+  Only the production origin and the fixed device, language and world catalogs
+  are accepted. Each request is at most 512 bytes. Counts are approximate
+  browser telemetry. Never use them for billing, authorization or rewards.
+- `GET /api/v1/pulse/report?hours=24` accepts 24, 168 or 720 UTC hourly bins,
+  including the current partial hour. Use HTTPS with an Authorization Bearer
+  header. The private dashboard sends that header and refreshes the report.
+- Active tabs expire after 50 seconds without a report. A paused or inactive
+  tab leaves the live count. Session state expires after 30 minutes of silence
+  or one day. The last session codes and sequence numbers exist in memory only.
+- An isolated worker saves changed hourly aggregates in `DATA_DIR/pulse/`
+  every ten seconds and at graceful shutdown. Retention is 720 hourly bins.
+  A restart clears the current live set. Returning tabs start new sessions.
+  Check the report's storage flag for write errors. A bounded queue and rate
+  limits shed excess traffic without blocking game handlers.

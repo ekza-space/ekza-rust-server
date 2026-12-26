@@ -5,6 +5,7 @@ pub mod config;
 pub mod error;
 pub mod limits;
 pub mod origin_guard;
+pub mod pulse;
 pub mod realtime;
 pub mod routes;
 pub mod services;
