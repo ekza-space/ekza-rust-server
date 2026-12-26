@@ -241,6 +241,24 @@ joining an Academy roster. Seat names are never used to look up avatars.
 Run `node scripts/smoke-academy-presence.mjs` from the sibling Core checkout
 after building the debug server.
 
+## Tower Duel
+
+The full server registers the public `/towers` Socket.IO namespace.
+Guest-only deployments omit it. Core uses the existing transport so that
+the pilot ID can be matched to the math room roster. At most 24 arenas
+with two pilots each live in memory. Leaving or disconnecting removes
+the pilot's arena. A server restart clears all matches.
+
+Clients receive an `arenas` snapshot with `rev` and `games` on connection
+and after each change. Ignore snapshots with older revisions. Emit `act`
+with `kind` set to `create` (name, level 1–3), `join` (name, id) or
+`leave` (id). During a match send the arena id and zero-based turn with
+`shoot` (route, b), `block` (t, z) or `next`. The server validates roles,
+turns, puzzle solutions and the score. Both pilots confirm before the next
+round. Invalid commands emit `reject`. There is no timer, ranking or
+persistent state. Core's `scripts/smoke-towers.mjs` plays six rounds
+against the debug server using the same puzzle module as the browser.
+
 ## Chess club
 
 The full server registers a public Socket.IO namespace at `/chess` for the

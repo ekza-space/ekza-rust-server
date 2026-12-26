@@ -10,9 +10,10 @@
 //! - Writes are optimistic-concurrency: the client echoes the `serverRevision`
 //!   it last saw; a mismatch is rejected with the current state.
 //! - Every applied room state write is persisted before it is broadcast.
-//! - Games in the separate /chess namespace are ephemeral.
+//! - Games in the /chess and /towers namespaces are ephemeral.
 
 mod chess;
+mod duel;
 mod ekza;
 mod guest;
 mod planets;
@@ -1008,10 +1009,12 @@ pub async fn build_layer(
         .req_path(config.socket_path())
         .with_state(state.clone())
         .with_state(chess::Club::default())
+        .with_state(duel::Arenas::default())
         .max_payload(MAX_PAYLOAD_BYTES)
         .build_layer();
     if state.guest_rooms.is_none() {
         chess::register(&io);
+        duel::register(&io);
         ekza::start_refresh(io.clone(), state.clone());
         start_motion_loop(io.clone(), state);
     }
