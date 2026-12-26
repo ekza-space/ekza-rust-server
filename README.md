@@ -226,3 +226,33 @@ Build the server and run `node e2e/space-account.mjs` from this repository (requ
 the sibling Core dependencies). It starts isolated local fixtures and verifies two
 clients, reconnect, revocation and outage behavior over the actual Socket.IO layer.
 See `../core/docs/space-account-migration.md` for the coordinated release sequence.
+
+## Chess club
+
+The full server registers a public Socket.IO namespace at `/chess` for the
+Core chess room. Guest-only deployments exclude it. Each connection can
+sit at one table or watch. No wallet, account, chat or room writes are
+involved. Display names do not prove identity.
+
+A `club` snapshot contains a monotonically increasing revision, the table
+limit and public positions. Send `act` with `kind: "sit"`, a display `name`
+and a numeric `table` (0 creates a table). For `kind: "move"` send the
+assigned table, current half-move number `ply` and standard `uci` move string.
+The server owns the seats, move validation, positions and results. Clients
+discard older revisions. A rejected request gets a private `reject` code.
+`leave` and `resign` both require the current table id. A disconnect ends
+an active game, and the last departure removes its table. The prototype
+hosts up to 24 games per process. Use a single instance for this room.
+
+For a separate local playtest without other services, export a `--club`
+HTML file with Core and run the standalone binary.
+
+```sh
+(cd ../core && node scripts/academy-preview.mjs dist/club/index.html --club)
+cargo run --locked --bin chess_club -- 127.0.0.1 ../core/dist/club/index.html
+```
+
+Open `http://127.0.0.1:3001/` in two tabs. For two devices on a trusted LAN,
+supply the host's private IPv4 address and open that exact address on both
+devices. This HTTP demo serves the chosen file and the club alone. Use the
+regular server with its HTTPS deployment for public testing.

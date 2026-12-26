@@ -9,8 +9,10 @@
 //!   on-chain editor, or a configured moderator — resolved via RPC and cached.
 //! - Writes are optimistic-concurrency: the client echoes the `serverRevision`
 //!   it last saw; a mismatch is rejected with the current state.
-//! - Every applied write is persisted before it is broadcast.
+//! - Every applied room state write is persisted before it is broadcast.
+//! - Games in the separate /chess namespace are ephemeral.
 
+mod chess;
 mod ekza;
 mod guest;
 mod planets;
@@ -989,13 +991,25 @@ pub async fn build_layer(
     let (layer, io) = SocketIo::builder()
         .req_path(config.socket_path())
         .with_state(state.clone())
+        .with_state(chess::Club::default())
         .max_payload(MAX_PAYLOAD_BYTES)
         .build_layer();
     if state.guest_rooms.is_none() {
+        chess::register(&io);
         ekza::start_refresh(io.clone(), state.clone());
         start_motion_loop(io.clone(), state);
     }
     Ok((layer, io))
+}
+
+/// Dedicated chess-only preview. No account, storage or RPC dependencies.
+pub fn chess_layer() -> SocketIoLayer {
+    let (layer, io) = SocketIo::builder()
+        .with_state(chess::Club::default())
+        .max_payload(4096)
+        .build_layer();
+    chess::register(&io);
+    layer
 }
 
 pub fn register_handlers(io: &SocketIo) {
