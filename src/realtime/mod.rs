@@ -77,10 +77,17 @@ enum PresenceRoom {
     Space(u32),
     World(u32, u8),
     Planet(u8),
+    Academy(&'static str),
 }
 
 impl PresenceRoom {
     fn parse(raw: &str) -> Option<Self> {
+        if let Some(room) = raw.strip_prefix("1/academy/") {
+            return ["math", "piano", "chess"]
+                .into_iter()
+                .find(|key| *key == room)
+                .map(Self::Academy);
+        }
         if let Some(number) = raw.strip_prefix("1/planet/") {
             let id = number.parse::<u8>().ok()?;
             return (planets::valid_id(id) && number == id.to_string()).then_some(Self::Planet(id));
@@ -108,6 +115,7 @@ impl std::fmt::Display for PresenceRoom {
             Self::Space(id) => write!(f, "{id}"),
             Self::World(id, slot) => write!(f, "{id}/world/{slot}"),
             Self::Planet(id) => write!(f, "1/planet/{id}"),
+            Self::Academy(room) => write!(f, "1/academy/{room}"),
         }
     }
 }
@@ -381,7 +389,9 @@ impl ClientsState {
                 entry.info.position = match room_id {
                     PresenceRoom::Space(_) => vec![0.0; 3],
                     // Wait for the first actual pose before rendering a world visitor.
-                    PresenceRoom::World(_, _) | PresenceRoom::Planet(_) => Vec::new(),
+                    PresenceRoom::World(_, _)
+                    | PresenceRoom::Planet(_)
+                    | PresenceRoom::Academy(_) => Vec::new(),
                 };
                 entry.info.rotation = 0.0;
                 entry.last_client_move_seq = 0;
@@ -486,6 +496,12 @@ impl ClientsState {
             PresenceRoom::Space(id) => {
                 self.validate_room_id(id, raw).await?;
                 self.ensure_room_loaded(id).await?;
+            }
+            PresenceRoom::Academy(_) => {
+                if self.guest_rooms.is_some() {
+                    return Err(RoomErrorCode::InvalidRoom);
+                }
+                self.validate_room_id(1, raw).await?;
             }
             PresenceRoom::Planet(_) => {
                 if self.guest_rooms.is_some() || self.planets.is_none() {
@@ -2072,6 +2088,28 @@ mod tests {
         assert_eq!(fields.remove("nickname").unwrap(), "Guest");
         assert_eq!(fields.remove("avatarHeightScale").unwrap(), 1.0);
         assert_eq!(full, pose);
+    }
+
+    #[test]
+    fn academy_rosters_have_exact_room_names() {
+        for name in ["math", "piano", "chess"] {
+            let channel = format!("1/academy/{name}");
+            let room = PresenceRoom::parse(&channel).unwrap();
+            assert_eq!(room, PresenceRoom::Academy(name));
+            assert_eq!(room.to_string(), channel);
+            assert_ne!(
+                space_room_name(room),
+                space_room_name(PresenceRoom::Space(1))
+            );
+        }
+        for raw in [
+            "1/academy/",
+            "2/academy/math",
+            "1/academy/Math",
+            "1/academy/chess/3",
+        ] {
+            assert!(PresenceRoom::parse(raw).is_none());
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@ chat and per-space room state over Socket.IO (axum + socketioxide).
 | Concern | Rule |
 |---|---|
 | Identity | Wallet signature (`auth`) and separately consented Ekza account session (`ekza request`). Only authorized wallets can edit room programs. Guests can change blocks in the public Sandbox. |
-| Rooms | Space IDs must be in `1..=Config.total_spaces`. The full service also accepts `<spaceId>/world/<1..3>` for separate island rosters. |
+| Rooms | Space IDs must be in `1..=Config.total_spaces`. The full service also accepts `<spaceId>/world/<1..3>` for separate island rosters and `1/academy/{chess,math,piano}` for Academy visitors. |
 | Edits | `room program update` requires the signer to be the **current NFT holder** of that space, an on-chain **editor** (only while `Space.owner` still equals the holder), or a `MODERATOR_WALLETS` entry. Resolved via RPC, cached `OWNERSHIP_CACHE_SECS`. |
 | Concurrency | Client echoes the `serverRevision` it last saw; mismatch → `rejected: "stale_revision"` with the current state. |
 | Durability | Every applied update is written to `DATA_DIR/rooms/<id>.json` (atomic rename) **before** broadcast. Survives restarts. |
@@ -226,6 +226,20 @@ Build the server and run `node e2e/space-account.mjs` from this repository (requ
 the sibling Core dependencies). It starts isolated local fixtures and verifies two
 clients, reconnect, revocation and outage behavior over the actual Socket.IO layer.
 See `../core/docs/space-account-migration.md` for the coordinated release sequence.
+
+## Academy presence
+
+The full server accepts `1/academy/chess`, `1/academy/math` and
+`1/academy/piano` as separate Space 1 rosters. These rooms have no room
+program or editor. Core uses its normal profile and presence events to
+join, update avatars and leave. The lecture and piano share only presence.
+Guest-only servers reject all three IDs.
+
+In Core the chess namespace shares the main transport so the seat ID matches
+the client's presence ID. A standalone connection can still play chess without
+joining an Academy roster. Seat names are never used to look up avatars.
+Run `node scripts/smoke-academy-presence.mjs` from the sibling Core checkout
+after building the debug server.
 
 ## Chess club
 
