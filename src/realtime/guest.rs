@@ -5,6 +5,7 @@ use super::{ClientInfo, RoomErrorCode, RoomProgramRecord, UserDataPayload};
 // arbitrary URL suffixes, absolute references or account avatar descriptors.
 const AVATARS: &[&str] = &[
     "/avatars/defaults/orbit.glb",
+    "/avatars/defaults/orbit-kitten.glb",
     "/avatars/defaults/witch.glb",
     "/avatars/defaults/astronaut.glb",
     "/avatars/defaults/chad.glb",
