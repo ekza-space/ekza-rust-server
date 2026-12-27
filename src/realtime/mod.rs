@@ -16,6 +16,7 @@ mod chess;
 mod duel;
 mod ekza;
 mod guest;
+mod piano;
 mod planets;
 mod props;
 mod sandbox;
@@ -141,6 +142,7 @@ struct ClientRecord {
     sandbox_limits: crate::limits::TokenBucket,
     planet_limits: crate::limits::TokenBucket,
     study_limits: crate::limits::TokenBucket,
+    piano: piano::Stream,
 }
 
 impl ClientRecord {
@@ -161,6 +163,7 @@ impl ClientRecord {
             wardrobe_limits: crate::limits::TokenBucket::new(3, 1.0),
             sandbox_limits: crate::limits::TokenBucket::new(16, 8.0),
             study_limits: crate::limits::TokenBucket::new(8, 4.0),
+            piano: Default::default(),
             planet_limits: crate::limits::TokenBucket::new(12, 3.0),
         }
     }
@@ -192,6 +195,8 @@ struct Motion {
 struct ClientInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     study: Option<study::Board>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    piano: Option<piano::Stage>,
     pub position: Vec<f32>,
     pub rotation: f32,
     pub avatar: String,
@@ -206,6 +211,7 @@ impl Default for ClientInfo {
     fn default() -> Self {
         Self {
             study: None,
+            piano: None,
             position: vec![0.0, 0.0, 0.0],
             rotation: 0.0,
             avatar: String::new(),
@@ -393,6 +399,8 @@ impl ClientsState {
             let previous_room = entry.room_id.replace(room_id);
             if previous_room != Some(room_id) {
                 entry.info.study = None;
+                entry.info.piano = None;
+                entry.piano = Default::default();
                 // Never carry a coordinate from a different scene into the initial roster.
                 entry.info.position = match room_id {
                     PresenceRoom::Space(_) => vec![0.0; 3],
@@ -425,6 +433,8 @@ impl ClientsState {
         let entry = guard.get_mut(id)?;
         entry.motion = None;
         entry.info.study = None;
+        entry.info.piano = None;
+        entry.piano = Default::default();
         entry.room_id.take()
     }
 
@@ -448,6 +458,8 @@ impl ClientsState {
         }
         entry.motion = None;
         entry.info.study = None;
+        entry.info.piano = None;
+        entry.piano = Default::default();
         entry.room_id.take()
     }
 
@@ -1070,6 +1082,9 @@ async fn prepare_socket(
         s.on("ekza request", ekza::on_request);
         s.on("chat message", on_chat_message);
         s.on("math study", study::change);
+        s.on("piano stage", piano::announce);
+        s.on("piano watch", piano::watch);
+        s.on("piano keys", piano::frame);
         s.on("goto", on_goto);
         s.on("room program update", on_room_program_update);
         s.on("planet request", planets::handle);
@@ -1780,6 +1795,8 @@ fn supersede_duplicate_presence(
                 && record.presence_token.as_deref() == Some(presence_token);
             duplicate.then(|| {
                 record.info.study = None;
+                record.info.piano = None;
+                record.piano = Default::default();
                 record.room_id = None;
                 record.motion = None;
                 id.clone()
@@ -1857,6 +1874,9 @@ fn movement_room(room_id: PresenceRoom, compact: bool) -> String {
 // All membership transitions hold the presence write lock. Leaving must also
 // remove motion subscriptions, including a displaced browser's old socket.
 fn leave_space_channels(socket: &SocketRef, room_id: PresenceRoom) {
+    if room_id == PresenceRoom::Academy("piano") {
+        piano::clear(socket);
+    }
     socket.leave([
         space_room_name(room_id),
         movement_room(room_id, false),
