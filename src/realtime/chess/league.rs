@@ -69,8 +69,8 @@ impl League {
                JOIN players b ON g.black=b.account WHERE g.id=?1",[id],
               |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
             let score = match result {
-                "whiteMate" | "blackLeft" => 1.0,
-                "blackMate" | "whiteLeft" => 0.0,
+                "whiteMate" | "blackLeft" | "blackTime" => 1.0,
+                "blackMate" | "whiteLeft" | "whiteTime" => 0.0,
                 "draw" => 0.5,
                 _ => return Err(rusqlite::Error::InvalidQuery),
             };

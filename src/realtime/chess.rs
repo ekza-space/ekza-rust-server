@@ -1,5 +1,8 @@
 //! Spectators and museum guests need no account. A rated seat always belongs
 //! to the Ekza account verified on the same connection's main namespace.
+mod clock;
+mod voice;
+use clock::{Blitz, Clock};
 mod league;
 mod museum;
 use super::ClientsState;
@@ -82,6 +85,8 @@ struct Player {
 }
 #[derive(Default, Clone)]
 struct Table {
+    clock: Option<Clock>,
+    voice: voice::Call,
     moves: Vec<String>,
     game: Option<i64>,
     delta: Option<i32>,
@@ -104,6 +109,7 @@ struct Snapshot {
 }
 #[derive(Serialize)]
 struct Position {
+    clock: Option<clock::Reading>,
     game: Option<i64>,
     delta: Option<i32>,
     id: u64,
@@ -119,10 +125,22 @@ struct Position {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum Action {
-    Sit { table: u64, slot: Option<usize> },
-    Move { table: u64, ply: u32, uci: String },
-    Leave { table: u64 },
-    Resign { table: u64 },
+    Sit {
+        table: u64,
+        slot: Option<usize>,
+        blitz: Option<Blitz>,
+    },
+    Move {
+        table: u64,
+        ply: u32,
+        uci: String,
+    },
+    Leave {
+        table: u64,
+    },
+    Resign {
+        table: u64,
+    },
 }
 
 fn insufficient(b: &Board) -> bool {
@@ -149,6 +167,9 @@ impl Table {
     }
     fn concede(&mut self, side: Color) {
         if self.playing() {
+            if let Some(c) = &mut self.clock {
+                c.stop(self.board.side_to_move(), std::time::Instant::now(), false);
+            }
             self.result = Some(if side == Color::White {
                 "whiteLeft"
             } else {
@@ -211,6 +232,7 @@ impl Room {
                 .tables
                 .iter()
                 .map(|t| Position {
+                    clock: t.clock.as_ref().map(|c| c.read(t.board.side_to_move())),
                     game: t.game,
                     delta: t.delta,
                     id: t.id,
@@ -233,17 +255,10 @@ impl Room {
             .ok_or("seat")?;
         let side = t.side(id).ok_or("seat")?;
         if t.playing() {
-            t.concede(side);
-            if let Some(db) = self.db.as_mut() {
-                // A disconnected seat must be released even if the disk is unavailable.
-                match db.record(t) {
-                    Ok(d) => t.delta = d,
-                    Err(e) => {
-                        storage(e);
-                        t.result = Some("interrupted");
-                    }
-                }
+            if !t.expired(std::time::Instant::now()) {
+                t.concede(side);
             }
+            t.finish(&mut self.db);
         }
         if side == Color::White {
             t.white = None
@@ -266,7 +281,7 @@ impl Room {
             return Err("auth");
         }
         match action {
-            Action::Sit { table, slot } => {
+            Action::Sit { table, slot, blitz } => {
                 if self.tables.iter().any(|t| t.side(&id).is_some()) {
                     return Err("seat");
                 }
@@ -294,6 +309,7 @@ impl Room {
                     self.next_id += 1;
                     self.tables.push(Table {
                         id: self.next_id,
+                        clock: blitz.map(Clock::new),
                         slot,
                         white: Some(player),
                         ..Table::default()
@@ -304,6 +320,9 @@ impl Room {
                         .iter_mut()
                         .find(|t| t.id == table && t.result.is_none() && t.black.is_none())
                         .ok_or("occupied")?;
+                    if t.clock.as_ref().map(|c| c.mode) != blitz {
+                        return Err("blitz");
+                    }
                     if let Some(db) = self.db.as_mut() {
                         t.game = Some(
                             db.begin(t.white.as_ref().ok_or("seat")?, &player)
@@ -311,6 +330,9 @@ impl Room {
                         );
                     }
                     t.black = Some(player);
+                    if let Some(c) = &mut t.clock {
+                        c.start();
+                    }
                 }
             }
             Action::Move { table, ply, uci } => {
@@ -319,11 +341,25 @@ impl Room {
                     .iter_mut()
                     .find(|t| t.id == table)
                     .ok_or("seat")?;
+                let side = t.side(&id).ok_or("seat")?;
+                let now = std::time::Instant::now();
+                if t.expired(now) {
+                    t.finish(&mut self.db);
+                    return Ok(());
+                }
                 let previous = t.clone();
-                t.play(t.side(&id).ok_or("seat")?, ply, uci)?;
+                t.play(side, ply, uci)?;
+                if let Some(c) = &mut t.clock {
+                    c.stop(side, now, true);
+                }
                 if let Err(e) = save(&mut self.db, t) {
                     *t = previous;
                     return Err(e);
+                }
+                if t.playing() {
+                    if let Some(c) = &mut t.clock {
+                        c.start();
+                    }
                 }
             }
             Action::Leave { table } => self.leave(&id, Some(table))?,
@@ -333,9 +369,15 @@ impl Room {
                     .iter_mut()
                     .find(|t| t.id == table && t.playing())
                     .ok_or("seat")?;
-                t.concede(t.side(&id).ok_or("seat")?);
+                let side = t.side(&id).ok_or("seat")?;
+                if t.expired(std::time::Instant::now()) {
+                    t.finish(&mut self.db);
+                    return Ok(());
+                }
+                let previous = t.clone();
+                t.concede(side);
                 if let Err(e) = save(&mut self.db, t) {
-                    t.result = None;
+                    *t = previous;
                     return Err(e);
                 }
             }
@@ -365,6 +407,7 @@ async fn broadcast(io: SocketIo, snapshot: Snapshot) {
 }
 async fn prepare(s: SocketRef) -> Result<(), Error> {
     museum::listen(&s);
+    voice::listen(&s);
     let quota = Arc::new(Mutex::new(TokenBucket::new(12, 4.0)));
     s.on(
         "act",
@@ -382,6 +425,14 @@ async fn prepare(s: SocketRef) -> Result<(), Error> {
                     let id = s.id.to_string();
                     let player = club.identity(&id).await;
                     let active = s.clone();
+                    let watch = match action {
+                        Action::Sit {
+                            table,
+                            blitz: Some(_),
+                            ..
+                        } if table != 0 => Some(table),
+                        _ => None,
+                    };
                     club.run(move |room| {
                         if !active.connected() {
                             return Err("seat");
@@ -392,13 +443,18 @@ async fn prepare(s: SocketRef) -> Result<(), Error> {
                             room.act(player.ok_or("auth")?, action)?;
                         }
                         room.revision += 1;
-                        Ok(room.snapshot())
+                        Ok((room.snapshot(), watch))
                     })
                     .await
                 }
                 .await;
                 match outcome {
-                    Ok(snapshot) => broadcast(io, snapshot).await,
+                    Ok((snapshot, watch)) => {
+                        if let Some(id) = watch {
+                            tokio::spawn(clock::watch(club, io.clone(), id));
+                        }
+                        broadcast(io, snapshot).await
+                    }
                     Err(e) => {
                         let _ = s.emit("reject", &e);
                     }
@@ -437,7 +493,11 @@ mod tests {
         }
     }
     fn sit(table: u64) -> Action {
-        Action::Sit { table, slot: None }
+        Action::Sit {
+            table,
+            slot: None,
+            blitz: None,
+        }
     }
     fn pair() -> Room {
         let mut r = Room::default();
@@ -459,6 +519,7 @@ mod tests {
     fn physical_slots_are_stable_and_cannot_be_double_booked() {
         let mut r = Room::default();
         let create = |slot| Action::Sit {
+            blitz: None,
             table: 0,
             slot: Some(slot),
         };
