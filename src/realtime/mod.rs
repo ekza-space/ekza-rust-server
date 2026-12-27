@@ -746,6 +746,7 @@ impl ClientsState {
                 room_id,
                 MoveBroadcast {
                     pose: MovePose {
+                        sprint: false,
                         id: id.clone(),
                         position: rec.info.position.clone(),
                         rotation: rec.info.rotation,
@@ -840,6 +841,8 @@ enum ChatMessageInput {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MovePayload {
+    #[serde(default)]
+    sprint: bool,
     position: Option<Vec<f32>>,
     rotation: Option<f32>,
     seq: Option<u64>,
@@ -914,6 +917,8 @@ struct MoveBroadcast {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MovePose {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    sprint: bool,
     id: String,
     position: Vec<f32>,
     rotation: f32,
@@ -1428,6 +1433,7 @@ async fn on_move(
     };
     let payload = MoveBroadcast {
         pose: MovePose {
+            sprint: payload.sprint,
             id,
             position: user.position,
             rotation,
@@ -2106,8 +2112,9 @@ mod tests {
 
     #[test]
     fn compact_moves_preserve_the_pose_and_legacy_fields_stay_flat() {
-        let packet = MoveBroadcast {
+        let mut packet = MoveBroadcast {
             pose: MovePose {
+                sprint: false,
                 id: "guest".into(),
                 position: vec![1.0, 2.0, 3.0],
                 rotation: 1.5,
@@ -2133,6 +2140,15 @@ mod tests {
         assert_eq!(fields.remove("nickname").unwrap(), "Guest");
         assert_eq!(fields.remove("avatarHeightScale").unwrap(), 1.0);
         assert_eq!(full, pose);
+        let legacy: MovePayload = serde_json::from_value(pose).unwrap();
+        assert!(!legacy.sprint);
+        packet.pose.sprint = true;
+        for data in [
+            serde_json::to_value(&packet.pose).unwrap(),
+            serde_json::to_value(&packet).unwrap(),
+        ] {
+            assert!(serde_json::from_value::<MovePayload>(data).unwrap().sprint);
+        }
     }
 
     #[test]
