@@ -248,6 +248,10 @@ pub fn validate_room_state(state: &RoomProgramState) -> Result<(), ValidationErr
                 if o.kind != "model" || !super::props::valid(prop) {
                     return Err(err("unknown Hub prop"));
                 }
+            } else if let Some(hash) = url.strip_prefix("ekza:asset:") {
+                if o.kind != "model" || !super::assets::valid_hash(hash) {
+                    return Err(err("invalid room model reference"));
+                }
             } else if !allowed_model(url) {
                 return Err(err("model must be https:// or ipfs:// (no inline data)"));
             }

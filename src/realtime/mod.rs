@@ -12,6 +12,7 @@
 //! - Every applied room state write is persisted before it is broadcast.
 //! - Ranked chess has durable games. Towers and museum screenings are ephemeral.
 
+pub(crate) mod assets;
 mod chess;
 mod duel;
 pub(crate) mod education;
@@ -1046,6 +1047,7 @@ pub async fn build_layer(
     let (layer, io) = SocketIo::builder()
         .req_path(config.socket_path())
         .with_state(state.clone())
+        .with_state(assets::Assets(config.data_dir.clone()))
         .with_state(club.clone())
         .with_state(duel::Arenas::default())
         .max_payload(MAX_PAYLOAD_BYTES)
@@ -1101,6 +1103,7 @@ async fn prepare_socket(
         s.on("piano keys", piano::frame);
         s.on("goto", on_goto);
         s.on("room program update", on_room_program_update);
+        assets::listen(&s);
         s.on("planet request", planets::handle);
         s.on("sandbox sync", sandbox::sync);
         s.on("sandbox edit", sandbox::edit);
@@ -1650,6 +1653,7 @@ async fn on_room_program_update(
     s: SocketRef,
     io: SocketIo,
     state: State<ClientsState>,
+    State(assets): State<assets::Assets>,
     TryData(payload): TryData<RoomProgramUpdatePayload>,
 ) {
     let id = s.id.to_string();
@@ -1711,6 +1715,15 @@ async fn on_room_program_update(
         return;
     }
 
+    if !assets.contains_all(room_id, &payload.state).await {
+        emit_room_error(
+            &s,
+            room_id,
+            RoomErrorCode::InvalidState,
+            Some("Missing room model.".into()),
+        );
+        return;
+    }
     let ids = payload
         .state
         .objects
