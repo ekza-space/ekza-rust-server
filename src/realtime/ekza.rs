@@ -1,5 +1,7 @@
 //! Space's account and catalogue boundary. Registry credentials never enter presence.
 use super::*;
+mod profiles;
+pub(super) use profiles::Profiles;
 use serde_json::{json, Value};
 use socketioxide::extract::AckSender;
 use std::time::Instant;
@@ -362,6 +364,14 @@ pub(super) async fn account_request(
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum Request {
+    PlayerCard {
+        target: String,
+    },
+    SaveCard {
+        #[serde(rename = "accountId")]
+        account_id: String,
+        settings: profiles::Settings,
+    },
     Catalogue,
     SpaceProps,
     SpaceWardrobe {
@@ -461,6 +471,11 @@ pub async fn on_request(
 async fn execute(state: &ClientsState, id: &str, req: Request) -> Result<Value> {
     let registry = &state.registry;
     match req {
+        Request::PlayerCard { target } => profiles::card(state, id, target).await,
+        Request::SaveCard {
+            account_id,
+            settings,
+        } => profiles::save(state, id, account_id, settings).await,
         Request::SpaceWardrobe { operation } => {
             if let WardrobeOperation::Save { avatar, .. } = &operation {
                 if avatar.len() > 64

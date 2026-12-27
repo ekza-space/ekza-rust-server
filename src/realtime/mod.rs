@@ -69,6 +69,7 @@ struct ClientsState {
     sandbox: Option<Arc<sandbox::Sandbox>>,
     planets: Option<Arc<planets::Studios>>,
     moderators: Arc<Vec<Pubkey>>,
+    profiles: ekza::Profiles,
     registry: ekza::Registry,
     guest_rooms: Option<Arc<BTreeMap<u32, u64>>>,
 }
@@ -241,6 +242,7 @@ impl ClientsState {
             sandbox: None,
             planets: None,
             moderators: Arc::new(moderators),
+            profiles: ekza::Profiles::default(),
             registry: ekza::Registry::new(String::new()),
             guest_rooms: None,
         }
@@ -1025,6 +1027,7 @@ pub async fn build_layer(
     let mut state = ClientsState::new(chain, store, config.moderators.clone());
     state.guest_rooms = config.guest_rooms.clone().map(Arc::new);
     if state.guest_rooms.is_none() {
+        state.profiles = ekza::Profiles::open(&config.data_dir).await?;
         state.registry = ekza::Registry::new(config.ekza_registry_url.clone());
         let store = RoomStore::open_sandboxes(&config.data_dir).await?;
         state.sandbox = Some(Arc::new(sandbox::Sandbox::new(store)));

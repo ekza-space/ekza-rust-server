@@ -51,7 +51,11 @@ const mock = createServer(async (req,res) => {
     if (req.headers.authorization!==`Bearer ${token}` || revoked) return reply({},401);
     return reply({projectId:'ekza-space',expiresAt:new Date(Date.now()+600000).toISOString(),account});
   }
-  if (req.url === '/v1/account/library') return reply({schema:'ekza.account.library.v1',projectId:'ekza-space',items:[avatar]});
+  if (req.url === '/v1/account/space/member-date') {
+    assert.equal(req.headers.authorization,'Bearer '+token);
+    return reply({registeredOn:'2026-04-14',email:'private'});
+  }
+  if (req.url === '/v1/account/library') return reply({account,schema:'ekza.account.library.v1',projectId:'ekza-space',items:[avatar]});
   if (req.url === '/v1/account/space/wardrobe') {
     assert.equal(req.headers.authorization,'Bearer '+token);
     assert.equal(body.accountId,account.id);
@@ -133,6 +137,25 @@ try {
     const device=(await rpc(player,{op:'device'})).data;
     const grant=(await rpc(player,{op:'poll',deviceCode:device.deviceCode})).data;
     assert.equal((await rpc(player,{op:'session',token:grant.accessToken})).data.account.username,'SpacePlayer');
+    const card = {op:'playerCard',target:player.id};
+    assert.deepEqual((await rpc(player,{op:'playerCard',target:observer.id})).data,{member:false});
+    const outsider=await connect(url);
+    assert.equal((await rpc(outsider,card)).status,404);
+    outsider.disconnect();
+    const settings = {bio:"I play piano",showDate:true,showLibrary:true};
+    const save = {op:"saveCard",accountId:account.id,settings};
+    assert.equal((await rpc(observer,save)).status,401);
+    assert.equal((await rpc(player,{...save,accountId:revisionId})).status,403);
+    assert.equal((await rpc(player,{...save,settings:{...settings,bio:"a".repeat(241)}})).status,422);
+    const hidden=(await rpc(observer,card)).data;
+    assert.equal(hidden.avatars,null);
+    assert.equal(hidden.registeredOn,null);
+    assert.equal((await rpc(player,save)).ok,true);
+    const shared=(await rpc(observer,card)).data;
+    assert.deepEqual(shared,{member:true,username:account.username,...settings,registeredOn:"2026-04-14",avatars:[{id,name:"Robert"}]});
+    assert.equal((await rpc(player,{...save,settings:{bio:"",showDate:false,showLibrary:false}})).ok,true);
+    assert.deepEqual((await rpc(observer,card)).data,hidden);
+    console.log("PASS same-room cards, owner-only settings, opt-in and withdrawal");
     assert.equal((await rpc(player,{op:'library'})).data.items[0].id,id);
     assert.equal((await rpc(player,{op:'equip',id,revisionId,sha256:'f'.repeat(64)})).status,409);
     const equipped=await rpc(player,{op:'equip',id,revisionId,sha256:sha}); assert.equal(equipped.ok,true);
