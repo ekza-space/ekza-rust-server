@@ -1782,6 +1782,7 @@ dependencies = [
  "rust_socketio",
  "serde",
  "serde_json",
+ "sha2",
  "socketioxide",
  "solana-pubkey",
  "subtle",

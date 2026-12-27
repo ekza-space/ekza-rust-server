@@ -16,12 +16,53 @@ impl Ledger {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         let db = Connection::open(path)?;
         db.execute_batch("PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS equipment (
+             digest BLOB PRIMARY KEY, account TEXT NOT NULL, name TEXT NOT NULL, official INTEGER NOT NULL,
+             expires INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS equipment_owner ON equipment(account);
             CREATE TABLE IF NOT EXISTS scores (
              account TEXT PRIMARY KEY, name TEXT NOT NULL, points INTEGER NOT NULL, tokens INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS thanks (
              contributor TEXT NOT NULL, student TEXT NOT NULL, day TEXT NOT NULL, count INTEGER NOT NULL,
              PRIMARY KEY (contributor,student,day));")?;
         Ok(Self(db))
+    }
+    // A grant can attribute work only. It is not a Registry session or teacher key.
+    pub fn registered(&self, user: &str) -> rusqlite::Result<u32> {
+        self.0.query_row(
+            "SELECT count(*) FROM equipment WHERE account=?1 AND expires>unixepoch()",
+            [user],
+            |r| r.get(0),
+        )
+    }
+    pub fn enroll(&self, digest: &[u8], owner: &Account, official: bool) -> rusqlite::Result<()> {
+        self.0
+            .execute("DELETE FROM equipment WHERE expires<=unixepoch()", [])?;
+        self.0.execute(
+            "INSERT INTO equipment VALUES(?1,?2,?3,?4,unixepoch()+7776000)",
+            params![digest, owner.id, owner.name, official],
+        )?;
+        Ok(())
+    }
+    pub fn restore(&self, digest: &[u8], official: bool) -> rusqlite::Result<Option<Account>> {
+        self.0
+            .query_row(
+                "SELECT account,name FROM equipment
+            WHERE digest=?1 AND official=?2 AND expires>unixepoch()",
+                params![digest, official],
+                |r| {
+                    Ok(Account {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                    })
+                },
+            )
+            .optional()
+    }
+    pub fn forget_devices(&self, account: &str) -> rusqlite::Result<()> {
+        self.0
+            .execute("DELETE FROM equipment WHERE account=?1", [account])?;
+        Ok(())
     }
     pub fn delivered(&self, owner: &Account, student: &str, tokens: u32) -> rusqlite::Result<()> {
         if owner.id == student || tokens == 0 {
@@ -113,4 +154,28 @@ fn independent_endorsements_only() {
     assert!(db.thank(&user, "three", 20).unwrap());
     assert_eq!(db.mine("one").unwrap().tokens, 630);
     assert_eq!(db.top().unwrap()[0].points, 11);
+}
+
+#[test]
+fn registration_is_scoped_and_revocable() {
+    let store = Ledger::open(Path::new(":memory:")).unwrap();
+    let user = Account {
+        id: "alice".into(),
+        name: "Alice".into(),
+    };
+    store.enroll(b"tag", &user, false).unwrap();
+    assert!(store.restore(b"tag", true).unwrap().is_none());
+    assert!(store.restore(b"other", false).unwrap().is_none());
+    assert_eq!(store.restore(b"tag", false).unwrap().unwrap().id, "alice");
+    store.forget_devices("other").unwrap();
+    assert_eq!(store.registered("alice").unwrap(), 1);
+    store
+        .0
+        .execute("UPDATE equipment SET expires=0", [])
+        .unwrap();
+    assert!(store.restore(b"tag", false).unwrap().is_none());
+    assert_eq!(store.registered("alice").unwrap(), 0);
+    store.enroll(b"new", &user, true).unwrap();
+    store.forget_devices("alice").unwrap();
+    assert!(store.restore(b"new", true).unwrap().is_none());
 }

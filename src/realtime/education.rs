@@ -11,6 +11,7 @@ use ledger::Ledger;
 use rand::Rng;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use socketioxide::{
     extract::{SocketRef, TryData},
     SocketIo,
@@ -71,10 +72,15 @@ enum Command {
     Offer {
         topic: String,
         key: Option<String>,
+        grant: Option<String>,
+        #[serde(default)]
+        persistent: bool,
         #[serde(default)]
         extra: HashMap<String, String>,
     },
     Link {
+        #[serde(default)]
+        remember: bool,
         code: String,
         topic: String,
     },
@@ -119,6 +125,8 @@ enum Command {
     },
 }
 struct Node {
+    persistent: bool,
+    digest: Option<[u8; 32]>,
     // Opaque per-relay device tags. Never written to disk or broadcast.
     devices: Option<Vec<String>>,
     socket: SocketRef,
@@ -267,13 +275,18 @@ impl Pool {
             .transpose()
             .map_err(storage)?
             .unwrap_or_default();
+        let registered = account
+            .map(|id| self.db.registered(id))
+            .transpose()
+            .map_err(storage)?
+            .unwrap_or(0);
         let score = account
             .map(|id| self.db.mine(id))
             .transpose()
             .map_err(storage)?;
         let _ = s.emit(
             "eduStats",
-            &json!({"topic":topic,"owned":owned,"official":official,"community":community,
+            &json!({"topic":topic,"owned":owned,"registered":registered,"official":official,"community":community,
        "waiting":waiting,"warnings":warnings,"blocked":blocked,"mine":score,"top":self.db.top().map_err(storage)?}),
         );
         Ok(())
@@ -352,7 +365,13 @@ impl Pool {
                 self.history.retain(|_, h| h.thread.as_ref() != Some(&id));
                 let _ = s.emit("eduDeleted", &id);
             }
-            Command::Offer { topic, key, extra } => {
+            Command::Offer {
+                topic,
+                key,
+                extra,
+                grant,
+                persistent,
+            } => {
                 check(&topic)?;
                 if self.nodes.len() >= MAX_NODES || self.nodes.iter().any(|n| n.socket.id == s.id) {
                     return Err("busy");
@@ -381,22 +400,57 @@ impl Pool {
                     }
                     topics.push(other);
                 }
+                let mut owner = None;
+                let mut digest = None;
+                if let Some(grant) = grant.filter(|g| persistent && g.len() == 64) {
+                    let tag: [u8; 32] = Sha256::digest(grant.as_bytes()).into();
+                    if let Some(user) = self.db.restore(&tag, official).map_err(storage)? {
+                        if self
+                            .nodes
+                            .iter()
+                            .any(|n| n.socket.connected() && n.digest == Some(tag))
+                            || self
+                                .nodes
+                                .iter()
+                                .filter(|n| {
+                                    n.socket.connected()
+                                        && n.owner.as_ref().is_some_and(|o| o.id == user.id)
+                                })
+                                .count()
+                                >= 3
+                        {
+                            return Err("busy");
+                        }
+                        owner = Some(user);
+                        digest = Some(tag);
+                    }
+                }
                 let mut node = Node {
+                    persistent,
+                    digest,
                     devices: None,
                     socket: s.clone(),
                     topics,
                     official,
-                    owner: None,
+                    owner,
                     code: None,
                     task: None,
                     last_used: 0,
                     cooldown: None,
                 };
-                node.issue();
+                if node.owner.is_some() {
+                    let _ = node.socket.emit("eduLinked", &true);
+                } else {
+                    node.issue();
+                }
                 let _ = s.emit("eduInventory", &self.inventory_salt);
                 self.nodes.push(node);
             }
-            Command::Link { code, topic } => {
+            Command::Link {
+                code,
+                topic,
+                remember,
+            } => {
                 let user = me()?;
                 if self
                     .nodes
@@ -419,6 +473,18 @@ impl Pool {
                             })
                     })
                     .ok_or("code")?;
+                if remember && node.persistent {
+                    if self.db.registered(&user.id).map_err(storage)? >= 3 {
+                        return Err("registry_full");
+                    }
+                    let grant = format!("{}{}", nonce(), nonce());
+                    let tag: [u8; 32] = Sha256::digest(grant.as_bytes()).into();
+                    self.db
+                        .enroll(&tag, &user, node.official)
+                        .map_err(storage)?;
+                    node.digest = Some(tag);
+                    let _ = node.socket.emit("eduGrant", &grant);
+                }
                 node.code = None;
                 node.owner = Some(user);
                 let _ = node.socket.emit("eduLinked", &true);
@@ -426,12 +492,14 @@ impl Pool {
             }
             Command::Withdraw => {
                 let user = me()?;
+                self.db.forget_devices(&user.id).map_err(storage)?;
                 let mut retry = vec![];
                 self.nodes.retain_mut(|n| {
                     if n.owner.as_ref().is_none_or(|a| a.id != user.id) {
                         return true;
                     }
                     n.owner = None;
+                    n.digest = None;
                     if n.official {
                         n.issue();
                         return true;
