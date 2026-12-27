@@ -1,6 +1,7 @@
 //! Independent GPU pool for private practice. A single thread owns leases,
 //! retries, and SQLite. A classroom presenter never delegates a public turn.
 mod archive;
+mod grove;
 mod ledger;
 pub(crate) use archive::report;
 use archive::{now, Archive, Mode};
@@ -1073,6 +1074,7 @@ pub(super) fn register(io: &SocketIo, clients: ClientsState, root: &str) -> std:
             Some((name.to_string(), k.trim().to_owned()))
         })
         .collect();
+    let grove = grove::start(Path::new(root), clients.clone())?;
     let mut pool = Pool {
         inventory_salt: nonce(),
         archive: Archive::open(&Path::new(root).join("dialogues.sqlite3"))
@@ -1115,6 +1117,7 @@ pub(super) fn register(io: &SocketIo, clients: ClientsState, root: &str) -> std:
             }
         })?;
     io.ns("/education", move |s: SocketRef| async move {
+        grove::attach(&s, grove.clone());
         let sender = tx.clone();
         let quota = Arc::new(Mutex::new(TokenBucket::new(14, 2.0)));
         s.on(
