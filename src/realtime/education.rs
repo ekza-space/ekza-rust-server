@@ -16,7 +16,7 @@ use socketioxide::{
     SocketIo,
 };
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::Path,
     sync::{mpsc, Arc, Mutex},
     time::{Duration, Instant},
@@ -61,6 +61,10 @@ fn nonce() -> String {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 enum Command {
+    Facility,
+    Inventory {
+        devices: Vec<String>,
+    },
     Stats {
         topic: String,
     },
@@ -115,6 +119,8 @@ enum Command {
     },
 }
 struct Node {
+    // Opaque per-relay device tags. Never written to disk or broadcast.
+    devices: Option<Vec<String>>,
     socket: SocketRef,
     topics: Vec<String>,
     official: bool,
@@ -159,6 +165,7 @@ struct Conversation {
     updated: Instant,
 }
 struct Pool {
+    inventory_salt: String,
     clients: ClientsState,
     db: Ledger,
     archive: Archive,
@@ -211,6 +218,33 @@ impl Node {
     }
 }
 impl Pool {
+    fn facility(&self) -> Value {
+        let mut machines = 0;
+        let mut unreported = 0;
+        let mut busy = 0;
+        let mut cooling = 0;
+        let mut devices = HashSet::new();
+        let mut official = HashSet::new();
+        for n in &self.nodes {
+            if !n.socket.connected() || (!n.official && n.owner.is_none()) {
+                continue;
+            }
+            machines += 1;
+            busy += usize::from(n.task.is_some());
+            cooling += usize::from(!n.available());
+            if let Some(tags) = &n.devices {
+                devices.extend(tags.iter());
+                if n.official {
+                    official.extend(tags.iter())
+                }
+            } else {
+                unreported += 1
+            }
+        }
+        json!({"nodes":machines,"unreported":unreported,"gpu":devices.len(),
+            "officialGpu":official.len(),"busy":busy,"cooling":cooling,"waiting":self.queue.len()})
+    }
+
     fn stats(&self, s: &SocketRef, topic: &str) -> Result<()> {
         check(topic)?;
         let me = identity(&self.clients, s);
@@ -252,6 +286,28 @@ impl Pool {
         let me = || identity(&self.clients, s).ok_or("auth");
         match cmd {
             Command::Stats { topic } => self.stats(s, &topic)?,
+            Command::Facility => {
+                let _ = s.emit("eduFacility", &self.facility());
+            }
+            Command::Inventory { devices } => {
+                let node = self
+                    .nodes
+                    .iter_mut()
+                    .find(|n| n.socket.id == s.id)
+                    .ok_or("denied")?;
+                if node.devices.is_some()
+                    || devices.len() > 16
+                    || devices.iter().any(|id| {
+                        id.len() != 64
+                            || !id
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    })
+                {
+                    return Err("denied");
+                }
+                node.devices = Some(devices);
+            }
             Command::Browse { topic, mine, page } => {
                 check(&topic)?;
                 let user = if mine { Some(me()?) } else { None };
@@ -326,6 +382,7 @@ impl Pool {
                     topics.push(other);
                 }
                 let mut node = Node {
+                    devices: None,
                     socket: s.clone(),
                     topics,
                     official,
@@ -336,6 +393,7 @@ impl Pool {
                     cooldown: None,
                 };
                 node.issue();
+                let _ = s.emit("eduInventory", &self.inventory_salt);
                 self.nodes.push(node);
             }
             Command::Link { code, topic } => {
@@ -732,6 +790,7 @@ pub(super) fn register(io: &SocketIo, clients: ClientsState, root: &str) -> std:
         })
         .collect();
     let mut pool = Pool {
+        inventory_salt: nonce(),
         archive: Archive::open(&Path::new(root).join("dialogues.sqlite3"))
             .map_err(std::io::Error::other)?,
         pruned: Instant::now(),
