@@ -86,6 +86,7 @@ struct Table {
     game: Option<i64>,
     delta: Option<i32>,
     id: u64,
+    slot: usize,
     white: Option<Player>,
     black: Option<Player>,
     board: Board,
@@ -106,6 +107,7 @@ struct Position {
     game: Option<i64>,
     delta: Option<i32>,
     id: u64,
+    slot: usize,
     white: Option<Player>,
     black: Option<Player>,
     fen: String,
@@ -117,7 +119,7 @@ struct Position {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum Action {
-    Sit { table: u64 },
+    Sit { table: u64, slot: Option<usize> },
     Move { table: u64, ply: u32, uci: String },
     Leave { table: u64 },
     Resign { table: u64 },
@@ -212,6 +214,7 @@ impl Room {
                     game: t.game,
                     delta: t.delta,
                     id: t.id,
+                    slot: t.slot,
                     white: t.white.clone(),
                     black: t.black.clone(),
                     fen: t.board.to_string(),
@@ -263,7 +266,7 @@ impl Room {
             return Err("auth");
         }
         match action {
-            Action::Sit { table } => {
+            Action::Sit { table, slot } => {
                 if self.tables.iter().any(|t| t.side(&id).is_some()) {
                     return Err("seat");
                 }
@@ -280,9 +283,18 @@ impl Room {
                     if self.tables.len() >= LIMIT {
                         return Err("full");
                     }
+                    // A table's physical location stays fixed until its last player leaves.
+                    // Older clients request the first available location.
+                    let slot = (0..LIMIT)
+                        .find(|&i| {
+                            slot.is_none_or(|wanted| wanted == i)
+                                && !self.tables.iter().any(|t| t.slot == i)
+                        })
+                        .ok_or("occupied")?;
                     self.next_id += 1;
                     self.tables.push(Table {
                         id: self.next_id,
+                        slot,
                         white: Some(player),
                         ..Table::default()
                     });
@@ -425,7 +437,7 @@ mod tests {
         }
     }
     fn sit(table: u64) -> Action {
-        Action::Sit { table }
+        Action::Sit { table, slot: None }
     }
     fn pair() -> Room {
         let mut r = Room::default();
@@ -442,6 +454,27 @@ mod tests {
                 uci: uci.into(),
             },
         )
+    }
+    #[test]
+    fn physical_slots_are_stable_and_cannot_be_double_booked() {
+        let mut r = Room::default();
+        let create = |slot| Action::Sit {
+            table: 0,
+            slot: Some(slot),
+        };
+        r.act(user("amy"), create(2)).unwrap();
+        assert_eq!(r.act(user("bob"), create(2)), Err("occupied"));
+        assert_eq!(r.act(user("bob"), create(LIMIT)), Err("occupied"));
+        r.act(user("bob"), sit(0)).unwrap();
+        r.leave("amy", None).unwrap();
+        r.act(user("sam"), create(2)).unwrap();
+        let slots: Vec<_> = r
+            .snapshot()
+            .tables
+            .into_iter()
+            .map(|t| (t.id, t.slot))
+            .collect();
+        assert_eq!(slots, vec![(2, 0), (3, 2)]);
     }
     #[test]
     fn seats_turns_and_positions_are_isolated() {
