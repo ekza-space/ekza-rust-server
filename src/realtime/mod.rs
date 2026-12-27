@@ -89,10 +89,12 @@ enum PresenceRoom {
 impl PresenceRoom {
     fn parse(raw: &str) -> Option<Self> {
         if let Some(room) = raw.strip_prefix("1/academy/") {
-            return ["math", "piano", "chess", "museum", "agora", "compute"]
-                .into_iter()
-                .find(|key| *key == room)
-                .map(Self::Academy);
+            return [
+                "math", "piano", "chess", "museum", "agora", "compute", "garden",
+            ]
+            .into_iter()
+            .find(|key| *key == room)
+            .map(Self::Academy);
         }
         if let Some(number) = raw.strip_prefix("1/planet/") {
             let id = number.parse::<u8>().ok()?;
@@ -2160,7 +2162,9 @@ mod tests {
 
     #[test]
     fn academy_rosters_have_exact_room_names() {
-        for name in ["math", "piano", "chess", "museum", "agora", "compute"] {
+        for name in [
+            "math", "piano", "chess", "museum", "agora", "compute", "garden",
+        ] {
             let channel = format!("1/academy/{name}");
             let room = PresenceRoom::parse(&channel).unwrap();
             assert_eq!(room, PresenceRoom::Academy(name));

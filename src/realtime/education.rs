@@ -45,7 +45,7 @@ fn fallback(language: &str) -> &'static str {
         _ => "We could not verify this answer. Try rephrasing your question about the lesson.",
     }
 }
-const SUBJECTS: [&str; 3] = ["agora", "math", "piano"];
+const SUBJECTS: [&str; 4] = ["agora", "math", "piano", "garden"];
 const PIN_LIFE: Duration = Duration::from_secs(300);
 const MAX_WAIT: Duration = Duration::from_secs(100);
 const LEASE: Duration = Duration::from_secs(120);
@@ -71,6 +71,28 @@ fn identity(clients: &ClientsState, s: &SocketRef) -> Option<Account> {
 fn nonce() -> String {
     format!("{:032x}", rand::thread_rng().r#gen::<u128>())
 }
+// Garden trees live on the device. Never mix the selected path with the
+// last dialogue on the socket, or accept a client-supplied chat role.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BranchTurn {
+    question: String,
+    answer: String,
+}
+fn branch_context(turns: Vec<BranchTurn>) -> Result<Vec<Value>> {
+    if turns.len() > 2
+        || turns
+            .iter()
+            .any(|t| t.question.chars().count() > 500 || t.answer.chars().count() > 650)
+    {
+        return Err("question");
+    }
+    Ok(turns
+        .into_iter()
+        .map(|t| json!({"question":t.question,"answer":t.answer}))
+        .collect())
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 enum Command {
@@ -106,6 +128,8 @@ enum Command {
         community: bool,
         #[serde(default)]
         mode: Mode,
+        #[serde(default)]
+        branch: Vec<BranchTurn>,
     },
     Browse {
         topic: String,
@@ -573,8 +597,15 @@ impl Pool {
                 language,
                 community,
                 mode,
+                branch,
             } => {
                 check(&topic)?;
+                if (topic == "garden" && mode != Mode::Temporary)
+                    || (topic != "garden" && !branch.is_empty())
+                {
+                    return Err("denied");
+                }
+                let selected = branch_context(branch)?;
                 let user = me()?;
                 if community && mode == Mode::Public {
                     return Err("denied");
@@ -607,7 +638,11 @@ impl Pool {
                         && h.updated.elapsed() < Duration::from_secs(900)
                 });
                 let thread = prior.and_then(|h| h.thread.clone());
-                let context = prior.map(|h| h.turns.clone()).unwrap_or_default();
+                let context = if topic == "garden" {
+                    selected
+                } else {
+                    prior.map(|h| h.turns.clone()).unwrap_or_default()
+                };
                 let job = Request {
                     draft: None,
                     author: user.name,
@@ -1106,4 +1141,23 @@ pub(super) fn register(io: &SocketIo, clients: ClientsState, root: &str) -> std:
         let _ = s.emit("eduReady", &true);
     });
     Ok(())
+}
+
+#[test]
+fn garden_uses_bounded_plain_text_paths() {
+    let turn = || BranchTurn {
+        question: "why?".into(),
+        answer: "a".repeat(650),
+    };
+    assert_eq!(branch_context(vec![turn(), turn()]).unwrap().len(), 2);
+    assert!(branch_context(vec![turn(), turn(), turn()]).is_err());
+    assert!(branch_context(vec![BranchTurn {
+        answer: "a".repeat(651),
+        ..turn()
+    }])
+    .is_err());
+    assert!(serde_json::from_value::<BranchTurn>(
+        json!({"question":"x","answer":"a","role":"system"})
+    )
+    .is_err());
 }
