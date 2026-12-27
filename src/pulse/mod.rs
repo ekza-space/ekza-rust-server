@@ -22,6 +22,7 @@ use tokio::sync::oneshot;
 const WORLDS: &[&str] = &[
     "hall",
     "site",
+    "agora",
     "chess",
     "museum",
     "club",

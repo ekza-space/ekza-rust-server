@@ -21,6 +21,7 @@ mod planets;
 mod props;
 mod sandbox;
 mod study;
+mod teacher;
 mod validate;
 
 use std::collections::{BTreeMap, HashMap};
@@ -87,7 +88,7 @@ enum PresenceRoom {
 impl PresenceRoom {
     fn parse(raw: &str) -> Option<Self> {
         if let Some(room) = raw.strip_prefix("1/academy/") {
-            return ["math", "piano", "chess", "museum"]
+            return ["math", "piano", "chess", "museum", "agora"]
                 .into_iter()
                 .find(|key| *key == room)
                 .map(Self::Academy);
@@ -1051,6 +1052,7 @@ pub async fn build_layer(
             tracing::error!(%error, "arena unavailable");
         }
         chess::register(&io);
+        teacher::register(&io, &config.data_dir);
         club.start_screenings();
         duel::register(&io);
         ekza::start_refresh(io.clone(), state.clone());
@@ -2156,7 +2158,7 @@ mod tests {
 
     #[test]
     fn academy_rosters_have_exact_room_names() {
-        for name in ["math", "piano", "chess", "museum"] {
+        for name in ["math", "piano", "chess", "museum", "agora"] {
             let channel = format!("1/academy/{name}");
             let room = PresenceRoom::parse(&channel).unwrap();
             assert_eq!(room, PresenceRoom::Academy(name));
