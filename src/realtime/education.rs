@@ -33,6 +33,18 @@ pub(super) async fn card(root: &Path, account: &str) -> Option<Value> {
         .flatten()
 }
 
+pub(super) const MODEL: &str = "gemma4:26b-a4b-it-q4_K_M";
+pub(super) const BUILD: &str = "5571076f3d70050487b26b341705799e0ab29b808164f90d20d4cf84f699d251";
+
+fn fallback(language: &str) -> &'static str {
+    match language {
+        "ru" => {
+            "Не удалось подтвердить ответ. Попробуйте переформулировать вопрос по теме занятия."
+        }
+        "zh" => "未能验证回答。请根据本课主题重新提问。",
+        _ => "We could not verify this answer. Try rephrasing your question about the lesson.",
+    }
+}
 const SUBJECTS: [&str; 3] = ["agora", "math", "piano"];
 const PIN_LIFE: Duration = Duration::from_secs(300);
 const MAX_WAIT: Duration = Duration::from_secs(100);
@@ -70,6 +82,8 @@ enum Command {
         topic: String,
     },
     Offer {
+        model: Option<String>,
+        build: Option<String>,
         topic: String,
         key: Option<String>,
         grant: Option<String>,
@@ -117,6 +131,10 @@ enum Command {
         #[serde(default)]
         refused: bool,
     },
+    Verdict {
+        id: String,
+        allowed: bool,
+    },
     Fail {
         id: String,
     },
@@ -125,6 +143,7 @@ enum Command {
     },
 }
 struct Node {
+    approved: bool,
     persistent: bool,
     digest: Option<[u8; 32]>,
     // Opaque per-relay device tags. Never written to disk or broadcast.
@@ -138,7 +157,24 @@ struct Node {
     last_used: u64,
     cooldown: Option<Instant>,
 }
+struct Delivery<'a> {
+    id: String,
+    owner: Option<Account>,
+    official: bool,
+    text: &'a str,
+    tokens: u32,
+    refused: bool,
+    flagged: bool,
+}
+struct Draft {
+    text: String,
+    tokens: u32,
+    author: Account,
+    tag: [u8; 32],
+    source: SocketRef,
+}
 struct Request {
+    draft: Option<Draft>,
     author: String,
     socket: SocketRef,
     student: String,
@@ -202,13 +238,13 @@ fn storage(e: rusqlite::Error) -> &'static str {
 impl Node {
     fn available(&self) -> bool {
         self.socket.connected()
-            && (self.official || self.owner.is_some())
+            && (self.official || (self.approved && self.owner.is_some()))
             && self.cooldown.is_none_or(|t| Instant::now() >= t)
     }
     fn matches(&self, r: &Request) -> bool {
         self.topics.contains(&r.topic)
             && self.available()
-            && (self.official || r.community)
+            && (self.official || (r.community && r.draft.is_none()))
             && (self.official || self.owner.as_ref().is_none_or(|a| a.id != r.student))
             && r.failed
                 .as_ref()
@@ -269,6 +305,12 @@ impl Pool {
         let official = active.clone().filter(|n| n.official).count();
         let community = active.filter(|n| !n.official && !mine(n)).count();
         let owned = self.nodes.iter().filter(mine).count();
+        let pending = self
+            .nodes
+            .iter()
+            .filter(mine)
+            .filter(|n| !n.official && !n.approved)
+            .count();
         let waiting = self.queue.iter().filter(|q| q.topic == topic).count();
         let (warnings, blocked) = account
             .map(|id| self.archive.status(id, now()))
@@ -286,7 +328,7 @@ impl Pool {
             .map_err(storage)?;
         let _ = s.emit(
             "eduStats",
-            &json!({"topic":topic,"owned":owned,"registered":registered,"official":official,"community":community,
+            &json!({"topic":topic,"owned":owned,"pending":pending,"registered":registered,"official":official,"community":community,
        "waiting":waiting,"warnings":warnings,"blocked":blocked,"mine":score,"top":self.db.top().map_err(storage)?}),
         );
         Ok(())
@@ -366,6 +408,8 @@ impl Pool {
                 let _ = s.emit("eduDeleted", &id);
             }
             Command::Offer {
+                model,
+                build,
                 topic,
                 key,
                 extra,
@@ -386,6 +430,9 @@ impl Pool {
                 } else {
                     false
                 };
+                if model.as_deref() != Some(MODEL) || build.as_deref() != Some(BUILD) {
+                    return Err("model");
+                }
                 let mut topics = vec![topic];
                 for (other, credential) in extra {
                     check(&other)?;
@@ -425,7 +472,9 @@ impl Pool {
                         digest = Some(tag);
                     }
                 }
+                let approved = digest.as_ref().is_some_and(|tag| self.db.approved(tag));
                 let mut node = Node {
+                    approved,
                     persistent,
                     digest,
                     devices: None,
@@ -444,6 +493,9 @@ impl Pool {
                     node.issue();
                 }
                 let _ = s.emit("eduInventory", &self.inventory_salt);
+                if !official {
+                    let _ = s.emit("eduAdmission", &approved);
+                }
                 self.nodes.push(node);
             }
             Command::Link {
@@ -557,6 +609,7 @@ impl Pool {
                 let thread = prior.and_then(|h| h.thread.clone());
                 let context = prior.map(|h| h.turns.clone()).unwrap_or_default();
                 let job = Request {
+                    draft: None,
                     author: user.name,
                     mode,
                     thread,
@@ -570,7 +623,7 @@ impl Pool {
                     failed: None,
                     context,
                 };
-                if !self.nodes.iter().any(|n| n.matches(&job)) {
+                if !self.nodes.iter().any(|n| n.official && n.matches(&job)) {
                     return Err("offline");
                 }
                 let (budget, last) = self
@@ -601,89 +654,116 @@ impl Pool {
                 unrelated,
                 refused,
             } => {
-                let (job, owner, official) = self.take(s, &id)?;
+                let (mut job, owner, official) = self.take(s, &id)?;
+                if job.draft.is_some() {
+                    self.retry(job, sid);
+                    return Err("answer");
+                }
                 let text = answer.trim();
+                if refused || unrelated {
+                    let flagged = official && unrelated && refused && tokens == 0;
+                    return self.deliver(
+                        s,
+                        job,
+                        Delivery {
+                            id,
+                            owner,
+                            official,
+                            text: "",
+                            tokens: 0,
+                            refused: true,
+                            flagged,
+                        },
+                    );
+                }
                 if text.is_empty()
                     || text.chars().count() > 3500
+                    || tokens == 0
                     || tokens > 850
                     || tokens as usize > text.len() + 4
+                    || text
+                        .chars()
+                        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
                 {
                     self.retry(job, sid);
                     return Err("answer");
                 }
-                if job.socket.connected()
-                    && identity(&self.clients, &job.socket).is_some_and(|a| a.id == job.student)
-                {
-                    let flagged = official && unrelated && refused && tokens == 0;
-                    let rejected = refused || unrelated;
-                    let tokens = if rejected { 0 } else { tokens };
-                    if flagged {
-                        if let Err(e) = self.archive.warn(&job.student, now()) {
-                            storage(e);
-                        }
+                if official {
+                    return self.deliver(
+                        s,
+                        job,
+                        Delivery {
+                            id,
+                            owner,
+                            official,
+                            text,
+                            tokens,
+                            refused: false,
+                            flagged: false,
+                        },
+                    );
+                }
+                // A volunteer may only propose a draft. It cannot issue a verdict,
+                // warn the learner, publish an answer or write credit.
+                let tag = self
+                    .nodes
+                    .iter()
+                    .find(|n| n.socket.id == s.id)
+                    .and_then(|n| n.digest)
+                    .ok_or("denied")?;
+                if !self.db.approved(&tag) || self.queue.len() >= MAX_REQUESTS {
+                    error(&job.socket, "failed");
+                    return Err("denied");
+                }
+                job.draft = Some(Draft {
+                    text: text.into(),
+                    tokens,
+                    author: owner.ok_or("auth")?,
+                    tag,
+                    source: s.clone(),
+                });
+                job.queued = Instant::now();
+                job.failed = None;
+                self.queue.push_front(job);
+            }
+            Command::Verdict { id, allowed } => {
+                let (mut job, _, official) = self.take(s, &id)?;
+                if !official || job.draft.is_none() {
+                    self.retry(job, sid);
+                    return Err("denied");
+                }
+                let draft = job.draft.take().unwrap();
+                let valid = self.db.approved(&draft.tag)
+                    && self.nodes.iter().any(|n| {
+                        n.socket.id == draft.source.id
+                            && n.socket.connected()
+                            && n.digest == Some(draft.tag)
+                    });
+                if !allowed {
+                    if let Some(n) = self.nodes.iter_mut().find(|n| n.digest == Some(draft.tag)) {
+                        n.approved = false;
+                        let _ = n.socket.emit("eduAdmission", &false);
                     }
-                    if let Err(e) = self.archive.record(
-                        &job.topic,
-                        false,
-                        !rejected,
-                        !rejected && job.mode == Mode::Public,
-                        flagged,
-                        tokens,
-                    ) {
+                    if let Err(e) = self.db.suspend(&draft.tag) {
                         storage(e);
                     }
-                    let thread = if rejected || job.mode == Mode::Temporary {
-                        None
-                    } else {
-                        self.archive.save(&job, text, official).unwrap_or_else(|e| {
-                            storage(e);
-                            None
-                        })
-                    };
-                    let receipt =
-                        owner
-                            .filter(|o| o.id != job.student && tokens > 0)
-                            .map(|owner| Receipt {
-                                id: id.clone(),
-                                owner,
-                                tokens,
-                            });
-                    let msg = json!({"id":id,"question":job.question,"answer":text,"tokens":tokens,"official":official,
-                           "eligible":receipt.is_some(),"thread":thread,"refused":rejected,"flagged":flagged});
-                    if job.socket.emit("eduReply", &msg).is_ok() {
-                        if rejected {
-                            let _ = self.stats(&job.socket, &job.topic);
-                            let _ = s.emit("eduDone", &id);
-                            return Ok(());
-                        }
-                        if let Some(r) = &receipt {
-                            if let Err(e) = self.db.delivered(&r.owner, &job.student, r.tokens) {
-                                storage(e);
-                            }
-                        }
-                        let mut turns = job.context;
-                        if turns.len() >= 2 {
-                            turns.remove(0);
-                        }
-                        turns.push(json!({"question":job.question,"answer":text.chars().take(650).collect::<String>()}));
-                        self.history.insert(
-                            job.socket.id.to_string(),
-                            Conversation {
-                                mode: job.mode,
-                                thread,
-                                student: job.student,
-                                topic: job.topic,
-                                community: job.community,
-                                turns,
-                                receipt,
-                                updated: Instant::now(),
-                            },
-                        );
-                    }
-                } else {
-                    error(&job.socket, "auth")
                 }
-                let _ = s.emit("eduDone", &id);
+                if allowed && valid {
+                    let _ = draft.source.emit("eduDone", &id);
+                }
+                return self.deliver(
+                    s,
+                    job,
+                    Delivery {
+                        id,
+                        owner: Some(draft.author),
+                        official: false,
+                        text: &draft.text,
+                        tokens: draft.tokens,
+                        refused: !allowed || !valid,
+                        flagged: false,
+                    },
+                );
             }
             Command::Fail { id } => {
                 let (job, _, _) = self.take(s, &id)?;
@@ -705,6 +785,94 @@ impl Pool {
                 let _ = s.emit("eduThanks", &json!({"id":id,"credited":success}));
             }
         }
+        Ok(())
+    }
+    fn deliver(&mut self, s: &SocketRef, job: Request, reply: Delivery<'_>) -> Result<()> {
+        let Delivery {
+            id,
+            owner,
+            official,
+            text,
+            tokens,
+            refused,
+            flagged,
+        } = reply;
+        if job.socket.connected()
+            && identity(&self.clients, &job.socket).is_some_and(|a| a.id == job.student)
+        {
+            let rejected = refused;
+            let tokens = if rejected { 0 } else { tokens };
+            let text = if rejected {
+                fallback(&job.language)
+            } else {
+                text
+            };
+            if flagged {
+                if let Err(e) = self.archive.warn(&job.student, now()) {
+                    storage(e);
+                }
+            }
+            if let Err(e) = self.archive.record(
+                &job.topic,
+                false,
+                !rejected,
+                !rejected && job.mode == Mode::Public,
+                flagged,
+                tokens,
+            ) {
+                storage(e);
+            }
+            let thread = if rejected || job.mode == Mode::Temporary {
+                None
+            } else {
+                self.archive.save(&job, text, official).unwrap_or_else(|e| {
+                    storage(e);
+                    None
+                })
+            };
+            let receipt = owner
+                .filter(|o| o.id != job.student && tokens > 0)
+                .map(|owner| Receipt {
+                    id: id.clone(),
+                    owner,
+                    tokens,
+                });
+            let msg = json!({"id":id,"question":job.question,"answer":text,"tokens":tokens,"official":official,
+                           "model":(!rejected).then_some(MODEL),"eligible":receipt.is_some(),"thread":thread,"refused":rejected,"flagged":flagged});
+            if job.socket.emit("eduReply", &msg).is_ok() {
+                if rejected {
+                    let _ = self.stats(&job.socket, &job.topic);
+                    let _ = s.emit("eduDone", &id);
+                    return Ok(());
+                }
+                if let Some(r) = &receipt {
+                    if let Err(e) = self.db.delivered(&r.owner, &job.student, r.tokens) {
+                        storage(e);
+                    }
+                }
+                let mut turns = job.context;
+                if turns.len() >= 2 {
+                    turns.remove(0);
+                }
+                turns.push(json!({"question":job.question,"answer":text.chars().take(650).collect::<String>()}));
+                self.history.insert(
+                    job.socket.id.to_string(),
+                    Conversation {
+                        mode: job.mode,
+                        thread,
+                        student: job.student,
+                        topic: job.topic,
+                        community: job.community,
+                        turns,
+                        receipt,
+                        updated: Instant::now(),
+                    },
+                );
+            }
+        } else {
+            error(&job.socket, "auth")
+        }
+        let _ = s.emit("eduDone", &id);
         Ok(())
     }
     fn cancel(&mut self, s: &SocketRef) {
@@ -801,6 +969,10 @@ impl Pool {
                 error(&job.socket, "expired");
                 continue;
             }
+            if !self.nodes.iter().any(|n| n.official && n.matches(&job)) {
+                error(&job.socket, "offline");
+                continue;
+            }
             let Some(index) = self
                 .nodes
                 .iter()
@@ -822,9 +994,18 @@ impl Pool {
             }
             self.counter += 1;
             let n = &mut self.nodes[index];
+            if !n.official && !n.digest.as_ref().is_some_and(|tag| self.db.approved(tag)) {
+                n.approved = false;
+                self.queue.push_front(job);
+                continue;
+            }
             n.last_used = self.counter;
             let id = nonce();
-            let payload = json!({"id":id,"topic":job.topic,"question":job.question,"language":job.language,"context":job.context});
+            let mut payload = json!({"id":id,"topic":job.topic,"question":job.question,"language":job.language,"context":job.context});
+            if let Some(draft) = &job.draft {
+                debug_assert!(n.official);
+                payload["draft"] = json!(draft.text);
+            }
             if n.socket.emit("eduJob", &payload).is_err() {
                 let sid = n.socket.id.to_string();
                 self.retry(job, sid);

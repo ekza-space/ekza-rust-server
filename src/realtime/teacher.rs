@@ -38,11 +38,25 @@ struct Stage {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 enum Command {
-    Host { key: String },
-    Pair { pin: String },
-    Ask { question: String, language: String },
-    Answer { id: u64, answer: String },
-    Fail { id: u64 },
+    Host {
+        key: String,
+        model: Option<String>,
+        build: Option<String>,
+    },
+    Pair {
+        pin: String,
+    },
+    Ask {
+        question: String,
+        language: String,
+    },
+    Answer {
+        id: u64,
+        answer: String,
+    },
+    Fail {
+        id: u64,
+    },
     Clear,
     Release,
     Renew,
@@ -112,8 +126,15 @@ impl Stage {
         let worker = self.worker.as_ref().is_some_and(|x| x.id == s.id);
         let speaker = self.speaker.as_ref().is_some_and(|x| x.id == s.id);
         match cmd {
-            Command::Host { key: given }
-                if key.len() >= 32 && equals(&given, key) && self.worker.is_none() =>
+            Command::Host {
+                key: given,
+                model,
+                build,
+            } if model.as_deref() == Some(super::education::MODEL)
+                && build.as_deref() == Some(super::education::BUILD)
+                && key.len() >= 32
+                && equals(&given, key)
+                && self.worker.is_none() =>
             {
                 self.worker = Some(s.clone());
                 self.issue();
