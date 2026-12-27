@@ -158,6 +158,15 @@ pub(super) async fn card(state: &ClientsState, viewer: &str, target: String) -> 
             )
         }
     );
+    let score = match state
+        .profiles
+        .root
+        .as_deref()
+        .and_then(|path| path.parent())
+    {
+        Some(data) => education::card(data, account).await,
+        None => None,
+    };
     // Recheck the privacy choices and both room memberships after network I/O.
     if state.profiles.read(account).await? != settings {
         return Err(Failure(409, "Profile changed."));
@@ -168,9 +177,11 @@ pub(super) async fn card(state: &ClientsState, viewer: &str, target: String) -> 
     {
         return Err(Failure(404, "Player left the room."));
     }
-    Ok(
-        json!({"member":true, "username":session["account"]["username"], "bio":settings.bio,
+    let mut profile = json!({"member":true, "username":session["account"]["username"], "bio":settings.bio,
         "showDate":settings.show_date,"showLibrary":settings.show_library,
-        "registeredOn":date,"avatars":library}),
-    )
+        "registeredOn":date,"avatars":library});
+    if let Some(value) = score {
+        profile["education"] = value;
+    }
+    Ok(profile)
 }

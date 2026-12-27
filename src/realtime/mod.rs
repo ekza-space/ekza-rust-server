@@ -14,6 +14,7 @@
 
 mod chess;
 mod duel;
+mod education;
 mod ekza;
 mod guest;
 mod piano;
@@ -1053,6 +1054,7 @@ pub async fn build_layer(
         }
         chess::register(&io);
         teacher::register(&io, &config.data_dir);
+        education::register(&io, state.clone(), &config.data_dir)?;
         club.start_screenings();
         duel::register(&io);
         ekza::start_refresh(io.clone(), state.clone());

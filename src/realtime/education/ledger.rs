@@ -1,0 +1,116 @@
+//! Durable social credit. Never store questions, answers, network addresses or device keys.
+use super::Account;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+use std::path::Path;
+
+#[derive(Default, Serialize)]
+pub(super) struct Score {
+    name: String,
+    points: u64,
+    tokens: u64,
+}
+pub(super) struct Ledger(Connection);
+
+impl Ledger {
+    pub fn open(path: &Path) -> rusqlite::Result<Self> {
+        let db = Connection::open(path)?;
+        db.execute_batch("PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS scores (
+             account TEXT PRIMARY KEY, name TEXT NOT NULL, points INTEGER NOT NULL, tokens INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS thanks (
+             contributor TEXT NOT NULL, student TEXT NOT NULL, day TEXT NOT NULL, count INTEGER NOT NULL,
+             PRIMARY KEY (contributor,student,day));")?;
+        Ok(Self(db))
+    }
+    pub fn delivered(&self, owner: &Account, student: &str, tokens: u32) -> rusqlite::Result<()> {
+        if owner.id == student || tokens == 0 {
+            return Ok(());
+        }
+        self.0.execute(
+            "INSERT INTO scores VALUES(?1,?2,0,?3)
+            ON CONFLICT(account) DO UPDATE SET name=excluded.name,tokens=tokens+excluded.tokens",
+            params![owner.id, owner.name, tokens],
+        )?;
+        Ok(())
+    }
+    // A card can display the two totals without learning the donor identity used in the ledger.
+    pub fn card(root: &Path, account: String) -> Option<serde_json::Value> {
+        let db = Connection::open_with_flags(
+            root.join("education.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .ok()?;
+        let score = Self(db).mine(&account).ok()?;
+        (score.tokens > 0).then(|| serde_json::json!({"points":score.points,"tokens":score.tokens}))
+    }
+    // Called at most once for a delivered turn. An exaggerated token claim cannot buy rank.
+    pub fn thank(&mut self, owner: &Account, student: &str, tokens: u32) -> rusqlite::Result<bool> {
+        if owner.id == student || tokens == 0 {
+            return Ok(false);
+        }
+        let tx = self.0.transaction()?;
+        tx.execute("DELETE FROM thanks WHERE day < date('now')", [])?;
+        let credited = tx.execute(
+            "INSERT INTO thanks VALUES(?1,?2,date('now'),1)
+            ON CONFLICT(contributor,student,day) DO UPDATE SET count=count+1 WHERE count<10",
+            params![owner.id, student],
+        )?;
+        if credited == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE scores SET points=points+1 WHERE account=?1",
+            [&owner.id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+    pub fn mine(&self, id: &str) -> rusqlite::Result<Score> {
+        self.0
+            .query_row(
+                "SELECT name, points, tokens FROM scores WHERE account=?1",
+                [id],
+                row,
+            )
+            .optional()
+            .map(Option::unwrap_or_default)
+    }
+    pub fn top(&self) -> rusqlite::Result<Vec<Score>> {
+        let mut stmt = self.0.prepare(
+            "SELECT name, points, tokens FROM scores WHERE points>0 ORDER BY points DESC,name,account LIMIT 10",
+        )?;
+        let rows = stmt.query_map([], row)?;
+        rows.collect()
+    }
+}
+fn row(r: &rusqlite::Row) -> rusqlite::Result<Score> {
+    Ok(Score {
+        name: r.get(0)?,
+        points: r.get(1)?,
+        tokens: r.get(2)?,
+    })
+}
+
+#[test]
+fn independent_endorsements_only() {
+    let mut db = Ledger::open(Path::new(":memory:")).unwrap();
+    let user = Account {
+        id: "one".into(),
+        name: "Ada".into(),
+    };
+    db.delivered(&user, "one", 90).unwrap();
+    assert_eq!(db.mine("one").unwrap().tokens, 0);
+    db.delivered(&user, "two", 610).unwrap();
+    db.delivered(&user, "three", 20).unwrap();
+    assert!(db.top().unwrap().is_empty());
+    assert!(!db.thank(&user, "one", 90).unwrap());
+    assert!(!db.thank(&user, "two", 0).unwrap());
+    for _ in 0..10 {
+        assert!(db.thank(&user, "two", 50).unwrap());
+    }
+    assert!(!db.thank(&user, "two", 90).unwrap());
+    assert!(db.thank(&user, "three", 20).unwrap());
+    assert_eq!(db.mine("one").unwrap().tokens, 630);
+    assert_eq!(db.top().unwrap()[0].points, 11);
+}
