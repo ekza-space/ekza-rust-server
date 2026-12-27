@@ -1,6 +1,9 @@
 //! Independent GPU pool for private practice. A single thread owns leases,
 //! retries, and SQLite. A classroom presenter never delegates a public turn.
+mod archive;
 mod ledger;
+pub(crate) use archive::report;
+use archive::{now, Archive, Mode};
 
 use super::ClientsState;
 use crate::limits::TokenBucket;
@@ -64,6 +67,8 @@ enum Command {
     Offer {
         topic: String,
         key: Option<String>,
+        #[serde(default)]
+        extra: HashMap<String, String>,
     },
     Link {
         code: String,
@@ -75,6 +80,21 @@ enum Command {
         question: String,
         language: String,
         community: bool,
+        #[serde(default)]
+        mode: Mode,
+    },
+    Browse {
+        topic: String,
+        mine: bool,
+        page: u32,
+    },
+    Read {
+        topic: String,
+        id: String,
+        after: u32,
+    },
+    Delete {
+        id: String,
     },
     Cancel,
     Forget,
@@ -82,6 +102,10 @@ enum Command {
         id: String,
         answer: String,
         tokens: u32,
+        #[serde(default)]
+        unrelated: bool,
+        #[serde(default)]
+        refused: bool,
     },
     Fail {
         id: String,
@@ -92,7 +116,7 @@ enum Command {
 }
 struct Node {
     socket: SocketRef,
-    topic: String,
+    topics: Vec<String>,
     official: bool,
     owner: Option<Account>,
     code: Option<(String, Instant)>,
@@ -101,8 +125,11 @@ struct Node {
     cooldown: Option<Instant>,
 }
 struct Request {
+    author: String,
     socket: SocketRef,
     student: String,
+    thread: Option<String>,
+    mode: Mode,
     topic: String,
     question: String,
     language: String,
@@ -123,6 +150,8 @@ struct Receipt {
 }
 struct Conversation {
     student: String,
+    thread: Option<String>,
+    mode: Mode,
     topic: String,
     community: bool,
     turns: Vec<Value>,
@@ -132,6 +161,8 @@ struct Conversation {
 struct Pool {
     clients: ClientsState,
     db: Ledger,
+    archive: Archive,
+    pruned: Instant,
     keys: HashMap<String, String>,
     nodes: Vec<Node>,
     queue: VecDeque<Request>,
@@ -160,7 +191,7 @@ impl Node {
             && self.cooldown.is_none_or(|t| Instant::now() >= t)
     }
     fn matches(&self, r: &Request) -> bool {
-        self.topic == r.topic
+        self.topics.contains(&r.topic)
             && self.available()
             && (self.official || r.community)
             && (self.official || self.owner.as_ref().is_none_or(|a| a.id != r.student))
@@ -192,11 +223,16 @@ impl Pool {
         let active = self
             .nodes
             .iter()
-            .filter(|n| n.topic == topic && n.available());
+            .filter(|n| n.topics.iter().any(|t| t == topic) && n.available());
         let official = active.clone().filter(|n| n.official).count();
         let community = active.filter(|n| !n.official && !mine(n)).count();
         let owned = self.nodes.iter().filter(mine).count();
         let waiting = self.queue.iter().filter(|q| q.topic == topic).count();
+        let (warnings, blocked) = account
+            .map(|id| self.archive.status(id, now()))
+            .transpose()
+            .map_err(storage)?
+            .unwrap_or_default();
         let score = account
             .map(|id| self.db.mine(id))
             .transpose()
@@ -204,7 +240,7 @@ impl Pool {
         let _ = s.emit(
             "eduStats",
             &json!({"topic":topic,"owned":owned,"official":official,"community":community,
-       "waiting":waiting,"mine":score,"top":self.db.top().map_err(storage)?}),
+       "waiting":waiting,"warnings":warnings,"blocked":blocked,"mine":score,"top":self.db.top().map_err(storage)?}),
         );
         Ok(())
     }
@@ -216,7 +252,51 @@ impl Pool {
         let me = || identity(&self.clients, s).ok_or("auth");
         match cmd {
             Command::Stats { topic } => self.stats(s, &topic)?,
-            Command::Offer { topic, key } => {
+            Command::Browse { topic, mine, page } => {
+                check(&topic)?;
+                let user = if mine { Some(me()?) } else { None };
+                let mut entries = self
+                    .archive
+                    .list(&topic, user.as_ref(), page)
+                    .map_err(storage)?;
+                let more = entries.len() > 20;
+                entries.truncate(20);
+                let live: std::collections::HashSet<_> = self
+                    .history
+                    .values()
+                    .filter_map(|h| h.thread.as_deref())
+                    .collect();
+                for e in &mut entries {
+                    e["live"] = json!(live.contains(e["id"].as_str().unwrap_or_default()));
+                }
+                let _ = s.emit(
+                    "eduList",
+                    &json!({"entries":entries,"mine":mine,"page":page,"more":more,"topic":topic}),
+                );
+            }
+            Command::Read { topic, id, after } => {
+                check(&topic)?;
+                let doc = self
+                    .archive
+                    .read(&topic, &id, me().ok().as_ref(), after)
+                    .map_err(storage)?;
+                let live = self
+                    .history
+                    .values()
+                    .any(|h| h.thread.as_ref() == Some(&id));
+                let _ = s.emit(
+                    "eduRead",
+                    &json!({"id":id,"doc":doc,"live":live,"after":after}),
+                );
+            }
+            Command::Delete { id } => {
+                if !self.archive.delete(&id, &me()?.id).map_err(storage)? {
+                    return Err("expired");
+                }
+                self.history.retain(|_, h| h.thread.as_ref() != Some(&id));
+                let _ = s.emit("eduDeleted", &id);
+            }
+            Command::Offer { topic, key, extra } => {
                 check(&topic)?;
                 if self.nodes.len() >= MAX_NODES || self.nodes.iter().any(|n| n.socket.id == s.id) {
                     return Err("busy");
@@ -231,9 +311,23 @@ impl Pool {
                 } else {
                     false
                 };
+                let mut topics = vec![topic];
+                for (other, credential) in extra {
+                    check(&other)?;
+                    if topics.contains(&other)
+                        || (official
+                            && !self.keys.get(&other).is_some_and(|k| {
+                                k.len() >= 32
+                                    && bool::from(k.as_bytes().ct_eq(credential.as_bytes()))
+                            }))
+                    {
+                        return Err("denied");
+                    }
+                    topics.push(other);
+                }
                 let mut node = Node {
                     socket: s.clone(),
-                    topic,
+                    topics,
                     official,
                     owner: None,
                     code: None,
@@ -259,7 +353,7 @@ impl Pool {
                     .nodes
                     .iter_mut()
                     .find(|n| {
-                        n.topic == topic
+                        n.topics.iter().any(|t| t == &topic)
                             && n.socket.connected()
                             && n.code.as_ref().is_some_and(|(pin, at)| {
                                 at.elapsed() < PIN_LIFE
@@ -300,9 +394,17 @@ impl Pool {
                 question,
                 language,
                 community,
+                mode,
             } => {
                 check(&topic)?;
                 let user = me()?;
+                if community && mode == Mode::Public {
+                    return Err("denied");
+                }
+                if self.archive.status(&user.id, now()).map_err(storage)?.1 > 0 {
+                    self.stats(s, &topic)?;
+                    return Err("blocked");
+                }
                 let q = question.trim();
                 if q.is_empty()
                     || q.chars().count() > 500
@@ -319,15 +421,19 @@ impl Pool {
                 {
                     return Err("busy");
                 }
-                let context = self
-                    .history
-                    .get(&sid)
-                    .filter(|h| {
-                        h.student == user.id && h.topic == topic && h.community == community
-                    })
-                    .map(|h| h.turns.clone())
-                    .unwrap_or_default();
+                let prior = self.history.get(&sid).filter(|h| {
+                    h.student == user.id
+                        && h.topic == topic
+                        && h.community == community
+                        && h.mode == mode
+                        && h.updated.elapsed() < Duration::from_secs(900)
+                });
+                let thread = prior.and_then(|h| h.thread.clone());
+                let context = prior.map(|h| h.turns.clone()).unwrap_or_default();
                 let job = Request {
+                    author: user.name,
+                    mode,
+                    thread,
                     socket: s.clone(),
                     student: user.id.clone(),
                     question: q.into(),
@@ -349,6 +455,9 @@ impl Pool {
                     return Err("rate");
                 }
                 *last = Instant::now();
+                self.archive
+                    .record(&job.topic, true, false, false, false, 0)
+                    .map_err(storage)?;
                 self.queue.push_back(job);
                 let _ = s.emit("eduProgress", &"queued");
             }
@@ -359,7 +468,13 @@ impl Pool {
                 }
                 let _ = s.emit("eduProgress", &"idle");
             }
-            Command::Answer { id, answer, tokens } => {
+            Command::Answer {
+                id,
+                answer,
+                tokens,
+                unrelated,
+                refused,
+            } => {
                 let (job, owner, official) = self.take(s, &id)?;
                 let text = answer.trim();
                 if text.is_empty()
@@ -373,6 +488,32 @@ impl Pool {
                 if job.socket.connected()
                     && identity(&self.clients, &job.socket).is_some_and(|a| a.id == job.student)
                 {
+                    let flagged = official && unrelated && refused && tokens == 0;
+                    let rejected = refused || unrelated;
+                    let tokens = if rejected { 0 } else { tokens };
+                    if flagged {
+                        if let Err(e) = self.archive.warn(&job.student, now()) {
+                            storage(e);
+                        }
+                    }
+                    if let Err(e) = self.archive.record(
+                        &job.topic,
+                        false,
+                        !rejected,
+                        !rejected && job.mode == Mode::Public,
+                        flagged,
+                        tokens,
+                    ) {
+                        storage(e);
+                    }
+                    let thread = if rejected || job.mode == Mode::Temporary {
+                        None
+                    } else {
+                        self.archive.save(&job, text, official).unwrap_or_else(|e| {
+                            storage(e);
+                            None
+                        })
+                    };
                     let receipt =
                         owner
                             .filter(|o| o.id != job.student && tokens > 0)
@@ -382,8 +523,13 @@ impl Pool {
                                 tokens,
                             });
                     let msg = json!({"id":id,"question":job.question,"answer":text,"tokens":tokens,"official":official,
-                           "eligible":receipt.is_some()});
+                           "eligible":receipt.is_some(),"thread":thread,"refused":rejected,"flagged":flagged});
                     if job.socket.emit("eduReply", &msg).is_ok() {
+                        if rejected {
+                            let _ = self.stats(&job.socket, &job.topic);
+                            let _ = s.emit("eduDone", &id);
+                            return Ok(());
+                        }
                         if let Some(r) = &receipt {
                             if let Err(e) = self.db.delivered(&r.owner, &job.student, r.tokens) {
                                 storage(e);
@@ -397,6 +543,8 @@ impl Pool {
                         self.history.insert(
                             job.socket.id.to_string(),
                             Conversation {
+                                mode: job.mode,
+                                thread,
                                 student: job.student,
                                 topic: job.topic,
                                 community: job.community,
@@ -477,6 +625,12 @@ impl Pool {
         }
     }
     fn sweep(&mut self) {
+        if self.pruned.elapsed() >= Duration::from_secs(3600) {
+            if let Err(e) = self.archive.prune(now()) {
+                storage(e);
+            }
+            self.pruned = Instant::now();
+        }
         let mut retry = vec![];
         self.nodes.retain_mut(|n| {
             let live = n.socket.connected();
@@ -544,7 +698,7 @@ impl Pool {
             let n = &mut self.nodes[index];
             n.last_used = self.counter;
             let id = nonce();
-            let payload = json!({"id":id,"question":job.question,"language":job.language,"context":job.context});
+            let payload = json!({"id":id,"topic":job.topic,"question":job.question,"language":job.language,"context":job.context});
             if n.socket.emit("eduJob", &payload).is_err() {
                 let sid = n.socket.id.to_string();
                 self.retry(job, sid);
@@ -578,6 +732,9 @@ pub(super) fn register(io: &SocketIo, clients: ClientsState, root: &str) -> std:
         })
         .collect();
     let mut pool = Pool {
+        archive: Archive::open(&Path::new(root).join("dialogues.sqlite3"))
+            .map_err(std::io::Error::other)?,
+        pruned: Instant::now(),
         clients,
         keys,
         db,

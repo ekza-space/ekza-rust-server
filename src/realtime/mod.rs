@@ -14,7 +14,7 @@
 
 mod chess;
 mod duel;
-mod education;
+pub(crate) mod education;
 mod ekza;
 mod guest;
 mod piano;

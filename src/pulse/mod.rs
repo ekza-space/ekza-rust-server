@@ -87,6 +87,7 @@ enum Message {
 }
 
 struct Api {
+    data: PathBuf,
     key: String,
     tx: mpsc::SyncSender<Message>,
     budget: Mutex<(std::time::Instant, u32)>,
@@ -115,11 +116,13 @@ pub fn routes(data: &str) -> io::Result<(Router, Option<Worker>)> {
 fn start(root: PathBuf, key: String) -> io::Result<(Router, Worker)> {
     let (tx, rx) = mpsc::sync_channel(1024);
     let (ready, wait) = mpsc::channel();
+    let data = root.parent().unwrap_or(&root).to_owned();
     let worker = thread::Builder::new()
         .name("pulse".to_owned())
         .spawn(move || store::run(root, rx, ready))?;
     wait.recv().map_err(io::Error::other)??;
     let api = Arc::new(Api {
+        data,
         key,
         tx: tx.clone(),
         budget: Mutex::new((std::time::Instant::now(), 0)),
@@ -197,7 +200,16 @@ async fn report(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     match rx.await {
-        Ok(body) => ([(header::CACHE_CONTROL, "private, no-store")], Json(body)).into_response(),
+        Ok(mut body) => {
+            if let Ok(Ok(rows)) = tokio::task::spawn_blocking(move || {
+                crate::realtime::education::report(&api.data, range.hours)
+            })
+            .await
+            {
+                body["education"] = serde_json::json!(rows);
+            }
+            ([(header::CACHE_CONTROL, "private, no-store")], Json(body)).into_response()
+        }
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
