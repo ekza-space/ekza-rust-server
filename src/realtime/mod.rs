@@ -19,6 +19,7 @@ mod guest;
 mod planets;
 mod props;
 mod sandbox;
+mod study;
 mod validate;
 
 use std::collections::{BTreeMap, HashMap};
@@ -139,6 +140,7 @@ struct ClientRecord {
     wardrobe_limits: crate::limits::TokenBucket,
     sandbox_limits: crate::limits::TokenBucket,
     planet_limits: crate::limits::TokenBucket,
+    study_limits: crate::limits::TokenBucket,
 }
 
 impl ClientRecord {
@@ -158,6 +160,7 @@ impl ClientRecord {
             ekza_limits: crate::limits::TokenBucket::new(8, 1.0),
             wardrobe_limits: crate::limits::TokenBucket::new(3, 1.0),
             sandbox_limits: crate::limits::TokenBucket::new(16, 8.0),
+            study_limits: crate::limits::TokenBucket::new(8, 4.0),
             planet_limits: crate::limits::TokenBucket::new(12, 3.0),
         }
     }
@@ -187,6 +190,8 @@ struct Motion {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ClientInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    study: Option<study::Board>,
     pub position: Vec<f32>,
     pub rotation: f32,
     pub avatar: String,
@@ -200,6 +205,7 @@ struct ClientInfo {
 impl Default for ClientInfo {
     fn default() -> Self {
         Self {
+            study: None,
             position: vec![0.0, 0.0, 0.0],
             rotation: 0.0,
             avatar: String::new(),
@@ -386,6 +392,7 @@ impl ClientsState {
             }
             let previous_room = entry.room_id.replace(room_id);
             if previous_room != Some(room_id) {
+                entry.info.study = None;
                 // Never carry a coordinate from a different scene into the initial roster.
                 entry.info.position = match room_id {
                     PresenceRoom::Space(_) => vec![0.0; 3],
@@ -417,6 +424,7 @@ impl ClientsState {
         let mut guard = self.inner.write().await;
         let entry = guard.get_mut(id)?;
         entry.motion = None;
+        entry.info.study = None;
         entry.room_id.take()
     }
 
@@ -439,6 +447,7 @@ impl ClientsState {
             return None;
         }
         entry.motion = None;
+        entry.info.study = None;
         entry.room_id.take()
     }
 
@@ -1060,6 +1069,7 @@ async fn prepare_socket(
         s.on("auth", on_auth);
         s.on("ekza request", ekza::on_request);
         s.on("chat message", on_chat_message);
+        s.on("math study", study::change);
         s.on("goto", on_goto);
         s.on("room program update", on_room_program_update);
         s.on("planet request", planets::handle);
@@ -1769,6 +1779,7 @@ fn supersede_duplicate_presence(
                 && record.room_id == Some(room_id)
                 && record.presence_token.as_deref() == Some(presence_token);
             duplicate.then(|| {
+                record.info.study = None;
                 record.room_id = None;
                 record.motion = None;
                 id.clone()
