@@ -24,6 +24,7 @@ const WORLDS: &[&str] = &[
     "site",
     "agora",
     "garden",
+    "life",
     "compute",
     "chess",
     "museum",

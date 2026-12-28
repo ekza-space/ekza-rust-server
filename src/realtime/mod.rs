@@ -18,6 +18,7 @@ mod duel;
 pub(crate) mod education;
 mod ekza;
 mod guest;
+mod life;
 mod piano;
 mod planets;
 mod props;
@@ -70,6 +71,7 @@ struct ClientsState {
     chain: ChainClient,
     store: RoomStore,
     sandbox: Option<Arc<sandbox::Sandbox>>,
+    life: life::Inbox,
     planets: Option<Arc<planets::Studios>>,
     moderators: Arc<Vec<Pubkey>>,
     profiles: ekza::Profiles,
@@ -91,7 +93,7 @@ impl PresenceRoom {
     fn parse(raw: &str) -> Option<Self> {
         if let Some(room) = raw.strip_prefix("1/academy/") {
             return [
-                "math", "piano", "chess", "museum", "agora", "compute", "garden",
+                "math", "piano", "chess", "museum", "agora", "compute", "garden", "life",
             ]
             .into_iter()
             .find(|key| *key == room)
@@ -147,6 +149,7 @@ struct ClientRecord {
     wardrobe_limits: crate::limits::TokenBucket,
     sandbox_limits: crate::limits::TokenBucket,
     planet_limits: crate::limits::TokenBucket,
+    life_limits: crate::limits::TokenBucket,
     study_limits: crate::limits::TokenBucket,
     piano: piano::Stream,
 }
@@ -168,6 +171,7 @@ impl ClientRecord {
             ekza_limits: crate::limits::TokenBucket::new(8, 1.0),
             wardrobe_limits: crate::limits::TokenBucket::new(3, 1.0),
             sandbox_limits: crate::limits::TokenBucket::new(16, 8.0),
+            life_limits: crate::limits::TokenBucket::new(4, 2.0),
             study_limits: crate::limits::TokenBucket::new(8, 4.0),
             piano: Default::default(),
             planet_limits: crate::limits::TokenBucket::new(12, 3.0),
@@ -245,6 +249,7 @@ impl ClientsState {
             chain,
             store,
             sandbox: None,
+            life: life::Inbox::default(),
             planets: None,
             moderators: Arc::new(moderators),
             profiles: ekza::Profiles::default(),
@@ -1059,6 +1064,7 @@ pub async fn build_layer(
         club.start_screenings();
         duel::register(&io);
         ekza::start_refresh(io.clone(), state.clone());
+        life::start(io.clone(), state.clone());
         start_motion_loop(io.clone(), state);
     }
     Ok((layer, io))
@@ -1094,6 +1100,7 @@ async fn prepare_socket(
         s.on("auth", on_auth);
         s.on("ekza request", ekza::on_request);
         s.on("chat message", on_chat_message);
+        s.on("life place", life::place);
         s.on("math study", study::change);
         s.on("piano stage", piano::announce);
         s.on("piano watch", piano::watch);
@@ -2173,7 +2180,7 @@ mod tests {
     #[test]
     fn academy_rosters_have_exact_room_names() {
         for name in [
-            "math", "piano", "chess", "museum", "agora", "compute", "garden",
+            "math", "piano", "chess", "museum", "agora", "compute", "garden", "life",
         ] {
             let channel = format!("1/academy/{name}");
             let room = PresenceRoom::parse(&channel).unwrap();
