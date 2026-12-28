@@ -8,6 +8,14 @@ use std::time::Instant;
 use tokio::sync::Mutex;
 
 pub const PREFIX: &str = "ekza-v2:";
+pub(super) fn display_name(account: &Value) -> &str {
+    account["displayName"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| account["username"].as_str())
+        .unwrap_or("Guest")
+}
+
 const PROJECT: &str = "ekza-space";
 const PROFILE: &str = "vrm-humanoid-v1";
 
@@ -364,6 +372,19 @@ pub(super) async fn account_request(
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum Request {
+    EditIdentity {
+        #[serde(rename = "accountId")]
+        account_id: String,
+        handle: String,
+        #[serde(rename = "displayName")]
+        display_name: String,
+        listed: bool,
+    },
+    FindPlayers {
+        #[serde(rename = "accountId")]
+        account_id: String,
+        query: String,
+    },
     PlayerCard {
         target: String,
     },
@@ -457,7 +478,7 @@ pub async fn on_request(
             | Request::Clear { .. }
             | Request::Library
     );
-    let result = execute(&state, &id, request).await;
+    let result = execute(&state, &io, &id, request).await;
     // Refresh presence after both success and explicit revocation, never expose tokens.
     if changes_presence {
         broadcast(&io, &state, &id).await;
@@ -468,9 +489,18 @@ pub async fn on_request(
     };
     let _ = ack.send(&response);
 }
-async fn execute(state: &ClientsState, id: &str, req: Request) -> Result<Value> {
+async fn execute(state: &ClientsState, io: &SocketIo, id: &str, req: Request) -> Result<Value> {
     let registry = &state.registry;
     match req {
+        Request::EditIdentity {
+            account_id,
+            handle,
+            display_name,
+            listed,
+        } => profiles::identity(state, io, id, account_id, handle, display_name, listed).await,
+        Request::FindPlayers { account_id, query } => {
+            profiles::search(state, id, account_id, query).await
+        }
         Request::PlayerCard { target } => profiles::card(state, id, target).await,
         Request::SaveCard {
             account_id,
@@ -554,10 +584,7 @@ async fn execute(state: &ClientsState, id: &str, req: Request) -> Result<Value> 
                     }
                     rec.info.avatar_height_scale = None;
                 }
-                rec.info.nickname = truncate(
-                    session["account"]["username"].as_str().unwrap_or(""),
-                    MAX_NICKNAME_LEN,
-                );
+                rec.info.nickname = truncate(display_name(&session["account"]), MAX_NICKNAME_LEN);
                 rec.ekza.token = Some(token);
                 rec.ekza.session = Some(session.clone());
                 Ok(session)

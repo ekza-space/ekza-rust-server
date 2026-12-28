@@ -338,10 +338,7 @@ impl ClientsState {
                     sanitize_avatar_height_scale(data.avatar_height_scale)
                 };
             entry.info.nickname = if let Some(session) = &entry.ekza.session {
-                truncate(
-                    session["account"]["username"].as_str().unwrap_or("Guest"),
-                    MAX_NICKNAME_LEN,
-                )
+                truncate(ekza::display_name(&session["account"]), MAX_NICKNAME_LEN)
             } else {
                 truncate(data.nickname.unwrap_or_default().trim(), MAX_NICKNAME_LEN)
             };

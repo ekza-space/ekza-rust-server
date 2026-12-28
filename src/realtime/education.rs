@@ -66,7 +66,10 @@ fn identity(clients: &ClientsState, s: &SocketRef) -> Option<Account> {
     let account = &rec.ekza.session.as_ref()?["account"];
     Some(Account {
         id: account["id"].as_str()?.to_owned(),
-        name: account["username"].as_str()?.chars().take(40).collect(),
+        name: super::ekza::display_name(account)
+            .chars()
+            .take(40)
+            .collect(),
     })
 }
 fn nonce() -> String {

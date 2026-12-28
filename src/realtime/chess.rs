@@ -51,7 +51,7 @@ impl Club {
         Some(Player {
             id: id.to_owned(),
             account: account["id"].as_str()?.to_owned(),
-            name: account["username"].as_str()?.to_owned(),
+            name: super::ekza::display_name(account).to_owned(),
         })
     }
     async fn run<T: Send + 'static>(
