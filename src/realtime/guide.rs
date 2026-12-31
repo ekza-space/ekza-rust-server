@@ -172,21 +172,26 @@ pub(super) fn routes(guide: Option<Arc<Bridge>>) -> Router {
         return Router::new();
     };
     let worker_key = std::env::var_os("EKZA_HALL_WORKER_KEY_FILE").and_then(read_key);
-    build_routes(guide, worker_key)
+    let proxy_cors = std::env::var("EKZA_HALL_GUIDE_PROXY_CORS").as_deref() == Ok("1");
+    build_routes(guide, worker_key, proxy_cors)
 }
 
-fn build_routes(guide: Arc<Bridge>, worker_key: Option<String>) -> Router {
+fn build_routes(guide: Arc<Bridge>, worker_key: Option<String>, proxy_cors: bool) -> Router {
     let mut api = Router::new()
         .route("/api/characters/guide/ticket", post(browser))
         .route("/api/characters/guide/history", post(browser))
-        .route("/api/characters/guide/forget", post(browser))
-        .layer(
+        .route("/api/characters/guide/forget", post(browser));
+    // Some reverse proxies already answer preflight and append headers.
+    // Browser origins are checked inside the handler in either configuration.
+    if !proxy_cors {
+        api = api.layer(
             CorsLayer::new()
                 .allow_origin([HeaderValue::from_static(SPACE)])
                 .allow_methods([Method::POST])
                 .allow_headers([header::CONTENT_TYPE])
                 .allow_credentials(true),
         );
+    }
     if let Some(key) = worker_key.filter(|key| is_token(key) && key != &guide.key) {
         api = api.route(
             "/api/characters/guide/worker",
@@ -405,13 +410,30 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, stub).await.unwrap() });
         let api = Router::new()
             .layer(CorsLayer::permissive())
-            .merge(build_routes(guide.clone(), Some("a".repeat(64))));
+            .merge(build_routes(guide.clone(), Some("a".repeat(64)), false));
         (guide, api, server)
     }
 
     async fn content(response: Response) -> Value {
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn proxy_cors_keeps_origin_validation_without_duplicate_headers() {
+        let (guide, _, server) = fixture().await;
+        let api = build_routes(guide, None, true);
+        let req = |origin: &'static str| api_request("history").header(header::ORIGIN, origin);
+        let response = send(&api, req(SPACE), json!({}), 200).await;
+        assert!(!response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+        assert!(!response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS));
+        assert!(response.headers().contains_key(header::SET_COOKIE));
+        send(&api, req("https://example.net"), json!({}), 403).await;
+        server.abort();
     }
 
     #[tokio::test]
@@ -526,7 +548,13 @@ mod tests {
             api_request("worker")
                 .header(header::AUTHORIZATION, format!("Bearer {}", "a".repeat(64)))
         };
-        send(&build_routes(guide.clone(), None), req(), json!({}), 404).await;
+        send(
+            &build_routes(guide.clone(), None, false),
+            req(),
+            json!({}),
+            404,
+        )
+        .await;
         send(
             &api,
             api_request("worker").header(header::AUTHORIZATION, "Bearer internal"),

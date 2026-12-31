@@ -74,6 +74,9 @@ request to the hash of a random host-only secure HttpOnly cookie. The worker
 uses HTTPS POST on `/api/characters/guide/worker` with its bearer header,
 without browser origins or cookies. Only the server can call the private
 `/reply` endpoint. The rest of the room server retains its own CORS policy.
+Set `EKZA_HALL_GUIDE_PROXY_CORS=1` when the edge already handles
+preflight and sets credentialed CORS headers. The guide still checks the
+exact browser origin on each request.
 
 ## Demo planet studios
 
