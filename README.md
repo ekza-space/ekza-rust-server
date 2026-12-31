@@ -42,6 +42,23 @@ Server → client: `auth nonce { nonce, message }`, `auth result { ok, wallet?, 
 plus `existing clients`, `new user`, `move`, `chat message`, `delete`. Presence
 snapshots and `new user`/`move` payloads include `avatarHeightScale` when set.
 
+## Local Portal Hall guide
+
+The character pilot launches its full room server on `HOST=127.0.0.1` with
+a temporary `EKZA_HALL_GUIDE_PORT` and `EKZA_HALL_GUIDE_KEY`. The bridge
+is disabled by default and unavailable in guest mode. Only accepted room
+`1` chat with `guide: {ticket, lang}` calls the loopback guide. The
+one-use ticket stays out of the public chat. Never log it. The guide
+receives the message, its server ID, language and ticket. The pilot stores
+these conversations locally and handles the player's history.
+
+The normal chat acknowledgement precedes inference. A successful answer is
+a public `chat message` from server ID `ekza:kitten` with `replyTo` set
+to the original message ID and an optional `action` identifier. Clients
+must allowlist actions and distinguish the guide by ID, never by nickname.
+Unavailable or busy guides send `guide unavailable {roomId, replyTo}` only
+to the requester if still in the hall.
+
 ## Demo planet studios
 
 The full site uses twelve separate `1/planet/<1..12>` presence channels.

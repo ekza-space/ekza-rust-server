@@ -18,6 +18,7 @@ mod duel;
 pub(crate) mod education;
 mod ekza;
 mod guest;
+mod guide;
 mod life;
 mod piano;
 mod planets;
@@ -76,6 +77,7 @@ struct ClientsState {
     moderators: Arc<Vec<Pubkey>>,
     profiles: ekza::Profiles,
     registry: ekza::Registry,
+    guide: Option<Arc<guide::Bridge>>,
     guest_rooms: Option<Arc<BTreeMap<u32, u64>>>,
 }
 
@@ -254,6 +256,7 @@ impl ClientsState {
             moderators: Arc::new(moderators),
             profiles: ekza::Profiles::default(),
             registry: ekza::Registry::new(String::new()),
+            guide: None,
             guest_rooms: None,
         }
     }
@@ -842,6 +845,8 @@ enum ChatMessageInput {
     Text(String),
     Object {
         message: String,
+        // Parse separately so malformed guide metadata never breaks normal chat.
+        guide: Option<serde_json::Value>,
         #[serde(rename = "roomId")]
         room_id: Option<String>,
     },
@@ -1036,6 +1041,9 @@ pub async fn build_layer(
     if state.guest_rooms.is_none() {
         state.profiles = ekza::Profiles::open(&config.data_dir).await?;
         state.registry = ekza::Registry::new(config.ekza_registry_url.clone());
+        if config.host == "127.0.0.1" {
+            state.guide = guide::Bridge::from_env().map(Arc::new);
+        }
         let store = RoomStore::open_sandboxes(&config.data_dir).await?;
         state.sandbox = Some(Arc::new(sandbox::Sandbox::new(store)));
         let store = RoomStore::open_planets(&config.data_dir).await?;
@@ -1312,15 +1320,20 @@ fn emit_room_claim_error(
 
 async fn on_chat_message(
     s: SocketRef,
+    io: SocketIo,
     state: State<ClientsState>,
     ack: AckSender,
     TryData(payload): TryData<ChatMessageInput>,
 ) {
     use serde_json::json;
     let id = s.id.to_string();
-    let (text, expected_room) = match payload {
-        Ok(ChatMessageInput::Text(text)) => (text, None),
-        Ok(ChatMessageInput::Object { message, room_id }) => (message, room_id),
+    let (text, expected_room, guide) = match payload {
+        Ok(ChatMessageInput::Text(text)) => (text, None, None),
+        Ok(ChatMessageInput::Object {
+            message,
+            room_id,
+            guide,
+        }) => (message, room_id, guide),
         Err(_) => {
             let _ = ack.send(&json!({"ok": false, "error": "invalid_message"}));
             return;
@@ -1369,6 +1382,10 @@ async fn on_chat_message(
         return;
     }
     let _ = ack.send(&json!({"ok": true, "messageId": payload.message_id}));
+    drop(_presence_read);
+    if let (PresenceRoom::Space(1), Some(request)) = (room_id, guide) {
+        guide::reply(&state, &io, &s, request, &payload).await;
+    }
 }
 
 async fn on_set_user_data(
