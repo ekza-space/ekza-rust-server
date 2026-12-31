@@ -1029,7 +1029,7 @@ struct RoomAccessBroadcast {
 
 pub async fn build_layer(
     config: &Config,
-) -> Result<(SocketIoLayer, SocketIo), crate::store::StoreError> {
+) -> Result<(SocketIoLayer, SocketIo, axum::Router), crate::store::StoreError> {
     let chain = ChainClient::new(
         config.solana_rpc_url.clone(),
         config.space_program_id,
@@ -1038,10 +1038,11 @@ pub async fn build_layer(
     let store = RoomStore::open(&config.data_dir).await?;
     let mut state = ClientsState::new(chain, store, config.moderators.clone());
     state.guest_rooms = config.guest_rooms.clone().map(Arc::new);
+    let public_guide = std::env::var("EKZA_HALL_GUIDE_PUBLIC").as_deref() == Ok("1");
     if state.guest_rooms.is_none() {
         state.profiles = ekza::Profiles::open(&config.data_dir).await?;
         state.registry = ekza::Registry::new(config.ekza_registry_url.clone());
-        if config.host == "127.0.0.1" {
+        if config.host == "127.0.0.1" || public_guide {
             state.guide = guide::Bridge::from_env().map(Arc::new);
         }
         let store = RoomStore::open_sandboxes(&config.data_dir).await?;
@@ -1049,6 +1050,7 @@ pub async fn build_layer(
         let store = RoomStore::open_planets(&config.data_dir).await?;
         state.planets = Some(planets::Studios::start(store));
     }
+    let api = guide::routes(state.guide.clone().filter(|_| public_guide));
     let club = if state.guest_rooms.is_none() {
         chess::Club::open(state.clone(), &config.data_dir)?
     } else {
@@ -1075,7 +1077,7 @@ pub async fn build_layer(
         life::start(io.clone(), state.clone());
         start_motion_loop(io.clone(), state);
     }
-    Ok((layer, io))
+    Ok((layer, io, api))
 }
 
 /// Dedicated chess-only preview. No account, storage or RPC dependencies.

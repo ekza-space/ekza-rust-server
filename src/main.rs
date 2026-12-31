@@ -18,7 +18,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     telemetry::init(&config);
 
     let state = AppState::new(config.clone());
-    let (socket_layer, io) = realtime::build_layer(&config).await?;
+    let (socket_layer, io, guide) = realtime::build_layer(&config).await?;
     realtime::register_handlers(&io);
 
     // Layer order (outermost first): origin guard → CORS → socket.io → REST/static.
@@ -28,7 +28,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .merge(pulse)
         .layer(socket_layer)
         .layer(app::cors_layer(&config))
-        .layer(OriginGuardLayer::new(Arc::new(config.clone())));
+        .layer(OriginGuardLayer::new(Arc::new(config.clone())))
+        // Guide routes enforce their own origin and authentication policies.
+        .merge(guide);
 
     let addr = config.bind_addr();
     let listener = tokio::net::TcpListener::bind(&addr).await?;

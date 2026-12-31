@@ -42,7 +42,7 @@ Server → client: `auth nonce { nonce, message }`, `auth result { ok, wallet?, 
 plus `existing clients`, `new user`, `move`, `chat message`, `delete`. Presence
 snapshots and `new user`/`move` payloads include `avatarHeightScale` when set.
 
-## Local Portal Hall guide
+## Portal Hall guide
 
 The character pilot launches its full room server on `HOST=127.0.0.1` with
 a temporary `EKZA_HALL_GUIDE_PORT` and `EKZA_HALL_GUIDE_KEY`. The bridge
@@ -58,6 +58,22 @@ to the original message ID and an optional `action` identifier. Clients
 must allowlist actions and distinguish the guide by ID, never by nickname.
 Unavailable or busy guides send `guide unavailable {roomId, replyTo}` only
 to the requester if still in the hall.
+
+### Public guide
+
+The full server can opt in with `EKZA_HALL_GUIDE_PUBLIC=1`, the loopback
+`EKZA_HALL_GUIDE_PORT` and `EKZA_HALL_GUIDE_KEY_FILE`. The latter contains
+the same random key as the private guide service. Both processes must share
+a network namespace. The dedicated operator uses a different 64-character
+lowercase hex secret in `EKZA_HALL_WORKER_KEY_FILE`. Without that file the
+worker endpoint is disabled. Never put these keys in browser builds.
+
+Only the origin `https://space.ekza.io` may POST JSON to
+`/api/characters/guide/{ticket,history,forget}`. The server binds each
+request to the hash of a random host-only secure HttpOnly cookie. The worker
+uses HTTPS POST on `/api/characters/guide/worker` with its bearer header,
+without browser origins or cookies. Only the server can call the private
+`/reply` endpoint. The rest of the room server retains its own CORS policy.
 
 ## Demo planet studios
 
