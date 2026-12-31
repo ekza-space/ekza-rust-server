@@ -1064,6 +1064,7 @@ pub async fn build_layer(
         .with_state(duel::Arenas::default())
         .max_payload(MAX_PAYLOAD_BYTES)
         .build_layer();
+    guide::pilot::listen(state.guide.clone(), io.clone(), &config.host).await?;
     if state.guest_rooms.is_none() {
         if let Err(error) = crate::arena::mount(&io, &config.data_dir) {
             tracing::error!(%error, "arena unavailable");
@@ -1110,6 +1111,7 @@ async fn prepare_socket(
         s.on("auth", on_auth);
         s.on("ekza request", ekza::on_request);
         s.on("chat message", on_chat_message);
+        s.on("guide received", guide::pilot::received);
         s.on("life place", life::place);
         s.on("math study", study::change);
         s.on("piano stage", piano::announce);

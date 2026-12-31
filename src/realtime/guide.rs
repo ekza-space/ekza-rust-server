@@ -18,6 +18,8 @@ use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 use tower_http::cors::CorsLayer;
 
+pub(super) mod pilot;
+
 const HALL: PresenceRoom = PresenceRoom::Space(1);
 
 pub(super) struct Bridge {
@@ -27,6 +29,7 @@ pub(super) struct Bridge {
     slots: Semaphore,
     browser: Semaphore,
     workers: Semaphore,
+    pilot: Option<pilot::Pending>,
 }
 
 #[derive(Deserialize)]
@@ -42,7 +45,11 @@ impl Bridge {
             Some(path) => read_key(path)?,
             None => std::env::var("EKZA_HALL_GUIDE_KEY").ok()?,
         };
-        Self::new(port, key)
+        let mut bridge = Self::new(port, key)?;
+        if std::env::var("EKZA_GUIDE_COMPUTE").as_deref() == Ok("1") {
+            bridge.pilot = Some(pilot::Pending::default());
+        }
+        Some(bridge)
     }
 
     fn new(port: u16, key: String) -> Option<Self> {
@@ -66,6 +73,7 @@ impl Bridge {
             slots: Semaphore::new(8),
             browser: Semaphore::new(16),
             workers: Semaphore::new(4),
+            pilot: None,
         })
     }
 
@@ -325,6 +333,12 @@ pub(super) async fn reply(
     // Socket.IO already runs this handler in its own task. Release the
     // presence lock for the entire HTTP round trip, then target current members.
     let answer = match &state.guide {
+        Some(bridge) if bridge.pilot.is_some() => {
+            if pilot::submit(bridge, &request, chat).await {
+                return;
+            }
+            None
+        }
         Some(bridge) => bridge.ask(request, chat).await,
         None => None,
     };
