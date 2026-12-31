@@ -358,7 +358,7 @@ impl Scheduler {
         generated: bool,
     ) -> Result<Id> {
         let a = self.check(node, session, epoch, attempt, fence)?;
-        if a.started.is_none() {
+        if a.started.is_none() && generated {
             return Err(Error::Conflict);
         }
         let id = a.job.clone();

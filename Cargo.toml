@@ -5,6 +5,7 @@ edition = "2021"
 default-run = "server"
 
 [dependencies]
+tokio-postgres = { version = "0.7", optional = true }
 axum = { version = "0.8.8", features = ["macros"] }
 dotenvy = "0.15.7"
 futures-util = "0.3.32"
@@ -33,6 +34,7 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 tempfile = "3"
 
 [features]
+compute = ["dep:tokio-postgres"]
 default = []
 agents = ["dep:rust_socketio"]
 
@@ -50,3 +52,8 @@ required-features = ["agents"]
 name = "world_agent"
 path = "src/bin/world_agent.rs"
 required-features = ["agents"]
+
+[[bin]]
+name = "compute"
+path = "src/bin/compute.rs"
+required-features = ["compute"]
