@@ -2,6 +2,7 @@ pub mod app;
 pub mod arena;
 pub mod auth;
 pub mod chain;
+pub mod compute;
 pub mod config;
 pub mod error;
 pub mod limits;
