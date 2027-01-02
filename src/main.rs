@@ -15,6 +15,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let _ = dotenvy::dotenv();
 
     let config = Config::from_env()?;
+    config.validate_storage()?;
     telemetry::init(&config);
 
     let state = AppState::new(config.clone());

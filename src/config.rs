@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 use std::env;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use solana_pubkey::Pubkey;
@@ -117,6 +119,11 @@ impl Config {
         })
     }
 
+    /// Run before opening any database or exposing a static file service.
+    pub fn validate_storage(&self) -> io::Result<()> {
+        check_separate_roots(Path::new(&self.static_dir), Path::new(&self.data_dir))
+    }
+
     pub fn socket_path(&self) -> &'static str {
         if self.guest_rooms.is_some() {
             "/guest/socket.io"
@@ -158,6 +165,52 @@ pub enum ConfigError {
     EmptyCorsOrigins,
     #[error("invalid pubkey in {0}: {1}")]
     InvalidPubkey(&'static str, String),
+}
+
+// Resolve existing ancestors, including symlinks, without creating an empty
+// public build for API-only servers. Do not treat dangling links as missing.
+fn resolve_root(path: &Path) -> io::Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::other("directory path must not be empty"));
+    }
+    let absolute = env::current_dir()?.join(path);
+    let mut existing = absolute.as_path();
+    let mut tail = Vec::new();
+    loop {
+        match existing.canonicalize() {
+            Ok(mut root) => {
+                if !root.is_dir() {
+                    return Err(io::Error::other("expected a directory"));
+                }
+                root.extend(tail.into_iter().rev());
+                return Ok(root);
+            }
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    && existing
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            {
+                let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
+                    return Err(err);
+                };
+                tail.push(name);
+                existing = parent;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn check_separate_roots(public: &Path, private: &Path) -> io::Result<()> {
+    let public = resolve_root(public)?;
+    let private = resolve_root(private)?;
+    if private.starts_with(&public) || public.starts_with(&private) {
+        return Err(io::Error::other(
+            "STATIC_DIR and DATA_DIR must be separate, non-nested directories",
+        ));
+    }
+    Ok(())
 }
 
 fn parse_origins(raw: &str) -> Result<Vec<String>, ConfigError> {
@@ -208,6 +261,38 @@ fn parse_guest_rooms(raw: &str) -> Result<BTreeMap<u32, u64>, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_and_private_roots_must_be_disjoint_even_before_first_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let data = root.join("data");
+        let build = root.join("build");
+        check_separate_roots(&build, &data).unwrap();
+        assert!(!build.exists());
+        assert!(check_separate_roots(root, &data).is_err());
+        assert!(check_separate_roots(&data, &data).is_err());
+        assert!(check_separate_roots(&data.join("web"), &data).is_err());
+        assert!(check_separate_roots(&build, &build.join("private/data")).is_err());
+        std::fs::create_dir(&build).unwrap();
+        assert!(check_separate_roots(&build.join(".."), &data).is_err());
+        check_separate_roots(&build, &root.join("build-private")).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_aliases_cannot_hide_overlap() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let public = root.join("public");
+        std::fs::create_dir(&public).unwrap();
+        symlink(&public, root.join("alias")).unwrap();
+        assert!(check_separate_roots(&public, &root.join("alias/private")).is_err());
+        assert!(check_separate_roots(&root.join("alias"), &public.join("private")).is_err());
+        symlink(root.join("missing"), root.join("dangling")).unwrap();
+        assert!(check_separate_roots(&root.join("dangling"), &root.join("data")).is_err());
+    }
 
     #[test]
     fn guest_rooms_require_an_unambiguous_home_and_pinned_revisions() {

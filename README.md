@@ -184,6 +184,13 @@ cp .env.example .env        # edit
 cargo run --bin server
 ```
 
+`make server` uses `STATIC_DIR=build`. A missing web build is fine for a
+standalone API server. Keep `DATA_DIR` (default `data`) on a private volume,
+outside the public tree. Startup rejects equal or nested roots, including
+aliases through symbolic links. Only place reviewed static files in the
+public tree and keep links to private files out of it. Socket transport
+logs are limited to warnings and errors even with `RUST_LOG=trace`.
+
 Tests:
 
 ```bash

@@ -3,7 +3,7 @@
 
 HOST ?= 127.0.0.1
 PORT ?= 3001
-STATIC_DIR ?= .
+STATIC_DIR ?= build
 
 EKZA_URL ?= http://$(HOST):$(PORT)
 BRIDGE_BIND ?= 127.0.0.1:5055
