@@ -15,6 +15,7 @@
 
 pub(crate) mod assets;
 mod chess;
+pub mod compute_devices;
 mod duel;
 pub(crate) mod education;
 mod ekza;
@@ -1098,7 +1099,11 @@ pub async fn build_layer(
             Err(_) => tracing::error!("personal home storage unavailable"),
         }
     }
-    let api = guide::routes(state.guide.clone().filter(|_| public_guide));
+    let api = guide::routes(
+        state.guide.clone().filter(|_| public_guide),
+        state.registry.clone(),
+        std::path::Path::new(&config.data_dir),
+    )?;
     let club = if state.guest_rooms.is_none() {
         chess::Club::open(state.clone(), &config.data_dir)?
     } else {

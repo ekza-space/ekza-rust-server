@@ -1,0 +1,299 @@
+use super::*;
+
+const NOW: u64 = 1_800_000_000;
+const GPU: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const BUILD: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+fn pair_request() -> Value {
+    json!({"action":"pair", "name":"NGC27 GPU_1.0-x", "digest": BUILD})
+}
+
+fn claim(pair: &Value) -> Value {
+    json!({"action":"claim","id":pair["id"],"code":pair["code"],"allowGuide":true})
+}
+
+async fn tested(db: &Store, key: &str) -> String {
+    let pair = db.device(key, pair_request(), NOW).await.unwrap();
+    let id = pair["id"].as_str().unwrap();
+    let claimed = db.owner("alice", claim(&pair), NOW).await.unwrap();
+    assert_eq!(claimed["device"]["state"], "paired");
+    assert_eq!(db.review(id, BUILD, true, NOW).await, Err(DENIED));
+    let tested = db
+        .device(key, json!({"action":"test","ms":987}), NOW)
+        .await
+        .unwrap();
+    assert_eq!(tested["device"]["state"], "review");
+    assert_eq!(tested["device"]["testMs"], 987);
+    assert_eq!(db.authorize(key, NOW).await, Err(DENIED));
+    id.to_owned()
+}
+
+#[tokio::test]
+async fn pair_is_retryable_short_lived_consent_bound_and_single_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Store::open(dir.path()).unwrap();
+    let pair = db.device(GPU, pair_request(), NOW).await.unwrap();
+    assert_eq!(pair["expiresAt"], NOW + 600);
+    assert!(pairing_hash(pair["code"].as_str().unwrap()).is_ok());
+    assert_eq!(
+        pair,
+        db.device(GPU, pair_request(), NOW + 59).await.unwrap()
+    );
+    let preview = json!({"action":"preview","code":pair["code"]});
+    let view = db.owner("alice", preview.clone(), NOW).await.unwrap();
+    assert_eq!(
+        view,
+        json!({"device":{
+            "id":pair["id"],"name":pair_request()["name"],"state":"pending",
+            "digest":BUILD,"testMs":null,"approved":false,"expiresAt":NOW+600,
+            "online":false,"lastSeen":null,"gpuPercent":null,"replies":0,
+        }})
+    );
+    assert_eq!(
+        db.owner("alice", preview.clone(), NOW + 600).await,
+        Err(StatusCode::GONE)
+    );
+    let new = db.device(GPU, pair_request(), NOW + 600).await.unwrap();
+    assert_ne!(pair["id"], new["id"]);
+    assert_eq!(db.owner("alice", preview, NOW + 600).await, Err(DENIED));
+    let mut invalid = claim(&new);
+    invalid["allowGuide"] = json!(false);
+    assert_eq!(db.owner("alice", invalid, NOW + 601).await, Err(DENIED));
+    let mut wrong = claim(&new);
+    wrong["id"] = pair["id"].clone();
+    assert_eq!(db.owner("alice", wrong, NOW + 601).await, Err(DENIED));
+    let second = Store::open(dir.path()).unwrap();
+    let (a, b) = tokio::join!(
+        db.owner("alice", claim(&new), NOW + 601),
+        second.owner("bob", claim(&new), NOW + 601)
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    let stranger = if a.is_ok() { "bob" } else { "alice" };
+    assert_eq!(
+        db.owner(stranger, json!({"action":"list"}), NOW + 602)
+            .await
+            .unwrap(),
+        json!({"devices":[]})
+    );
+    for action in ["pause", "resume", "revoke"] {
+        assert_eq!(
+            db.owner(stranger, json!({"action":action,"id":new["id"]}), NOW + 602)
+                .await,
+            Err(DENIED)
+        );
+    }
+    assert_eq!(
+        db.device(GPU, pair_request(), NOW + 602).await,
+        Err(CONFLICT)
+    );
+    let db = db.0.lock().unwrap();
+    let (key, code): (Vec<u8>, Option<Vec<u8>>) = db
+        .query_row("SELECT token_hash,code_hash FROM devices", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(key, bearer(GPU).unwrap());
+    assert!(code.is_none());
+}
+
+#[tokio::test]
+async fn exclusive_review_is_atomic_durable_and_does_not_restore_shared_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Store::open(dir.path()).unwrap();
+    let admin = Store::open(dir.path()).unwrap();
+    let a = tested(&server, GPU).await;
+    let b = tested(&server, OTHER).await;
+    assert_eq!(admin.review(&a, OTHER, true, NOW).await, Err(DENIED));
+    assert!(server.legacy().await);
+    let (first, second) = tokio::join!(
+        admin.review(&a, BUILD, true, NOW),
+        server.review(&b, BUILD, true, NOW)
+    );
+    assert_ne!(first.is_ok(), second.is_ok());
+    let (live, token, waiting) = if first.is_ok() {
+        (&a, GPU, &b)
+    } else {
+        (&b, OTHER, &a)
+    };
+    assert!(!server.legacy().await);
+    let (id, generation) = server.authorize(token, NOW).await.unwrap();
+    assert_eq!(id, *live);
+    assert_eq!(admin.review(waiting, BUILD, true, NOW).await, Err(CONFLICT));
+    admin.review(live, BUILD, false, NOW).await.unwrap();
+    assert!(!server.legacy().await);
+    assert_eq!(server.authorize(token, NOW).await, Err(DENIED));
+    admin.review(live, BUILD, true, NOW).await.unwrap();
+    assert!(server.authorize(token, NOW).await.unwrap().1 > generation);
+    server
+        .device(token, json!({"action":"revoke"}), NOW)
+        .await
+        .unwrap();
+    assert_eq!(server.authorize(token, NOW).await, Err(StatusCode::GONE));
+    assert_eq!(
+        admin.review(live, BUILD, true, NOW).await,
+        Err(StatusCode::GONE)
+    );
+    drop(admin);
+    drop(server);
+    let reopened = Store::open(dir.path()).unwrap();
+    assert!(!reopened.legacy().await);
+    assert_eq!(
+        reopened.review(waiting, BUILD, true, NOW).await.unwrap()["device"]["state"],
+        "active"
+    );
+}
+
+#[tokio::test]
+async fn worker_cannot_clear_or_downgrade_the_owners_pause() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Store::open(dir.path()).unwrap();
+    let id = tested(&db, GPU).await;
+    db.review(&id, BUILD, true, NOW).await.unwrap();
+    let (_, generation) = db.authorize(GPU, NOW).await.unwrap();
+    db.device(GPU, json!({"action":"pause"}), NOW)
+        .await
+        .unwrap();
+    assert_eq!(db.authorize(GPU, NOW).await, Err(DENIED));
+    db.device(GPU, json!({"action":"resume"}), NOW)
+        .await
+        .unwrap();
+    assert!(db.authorize(GPU, NOW).await.unwrap().1 > generation);
+    db.device(GPU, json!({"action":"pause"}), NOW)
+        .await
+        .unwrap();
+    let response = db
+        .owner("alice", json!({"action":"pause","id":id}), NOW)
+        .await
+        .unwrap();
+    assert_eq!(response["device"]["state"], "paused");
+    assert_eq!(response["device"]["approved"], true);
+    for action in ["resume", "pause", "resume"] {
+        assert_eq!(
+            db.device(GPU, json!({"action":action}), NOW).await,
+            Err(DENIED)
+        );
+    }
+    assert_eq!(db.authorize(GPU, NOW).await, Err(DENIED));
+    assert_eq!(db.sample(&id, Some(95), true, NOW).await, Err(DENIED));
+    assert!(!db.legacy().await);
+    db.owner("alice", json!({"action":"resume","id":id}), NOW)
+        .await
+        .unwrap();
+    assert!(db.authorize(GPU, NOW).await.unwrap().1 > generation);
+    db.owner("alice", json!({"action":"revoke","id":id}), NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.device(GPU, json!({"action":"status"}), NOW).await,
+        Err(StatusCode::GONE)
+    );
+    assert!(!db.legacy().await);
+}
+
+#[tokio::test]
+async fn samples_heartbeats_and_idle_expiry_are_independent() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Store::open(dir.path()).unwrap();
+    let id = tested(&db, GPU).await;
+    db.review(&id, BUILD, true, NOW).await.unwrap();
+    db.sample(&id, Some(0), false, NOW).await.unwrap();
+    assert_eq!(db.sample(&id, Some(101), true, NOW).await, Err(BAD));
+    let status = json!({"action":"status"});
+    let device = &db.device(GPU, status.clone(), NOW).await.unwrap()["device"];
+    assert_eq!(device["online"], false);
+    assert_eq!(device["gpuPercent"], 0);
+    db.device(GPU, json!({"action":"heartbeat"}), NOW + 1)
+        .await
+        .unwrap();
+    db.sample(&id, None, true, NOW + 20).await.unwrap();
+    for (offset, online, load) in [
+        (20, true, json!(0)),
+        (21, true, Value::Null),
+        (41, true, Value::Null),
+        (42, false, Value::Null),
+    ] {
+        let d = &db.device(GPU, status.clone(), NOW + offset).await.unwrap()["device"];
+        assert_eq!(d["online"], online);
+        assert_eq!(d["lastSeen"], NOW + 1);
+        assert_eq!(d["gpuPercent"], load);
+        assert_eq!(d["replies"], 1);
+    }
+    let renewal = NOW + DEVICE_TTL;
+    let d = db.device(GPU, status, renewal).await.unwrap();
+    assert_eq!(d["device"]["expiresAt"], renewal + DEVICE_TTL);
+    db.owner("alice", json!({"action":"list"}), renewal + 100)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.authorize(GPU, renewal + DEVICE_TTL).await,
+        Err(StatusCode::GONE)
+    );
+    assert!(!db.legacy().await);
+}
+
+#[tokio::test]
+async fn strict_inputs_and_broken_control_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Store::open(dir.path()).unwrap();
+    for body in [
+        json!({"action":"pair","name":" GPU","digest":BUILD}),
+        json!({"action":"pair","name":"G\n","digest":BUILD}),
+        json!({"action":"pair","name":"a".repeat(41),"digest":BUILD}),
+        json!({"action":"pair","name":"a","digest":"x"}),
+        json!({"action":"status","ms":1}),
+        json!({"action":"test","ms":1,"allowGuide":true}),
+    ] {
+        assert_eq!(db.device(GPU, body, NOW).await, Err(BAD));
+    }
+    assert_eq!(
+        db.device("invalid", pair_request(), NOW).await,
+        Err(StatusCode::UNAUTHORIZED)
+    );
+    tested(&db, GPU).await;
+    for ms in [0, 300001] {
+        assert_eq!(
+            db.device(GPU, json!({"action":"test","ms":ms}), NOW).await,
+            Err(BAD)
+        );
+    }
+    db.0.lock()
+        .unwrap()
+        .execute("DELETE FROM control", [])
+        .unwrap();
+    assert!(!db.legacy().await);
+    assert!(Store::open(dir.path()).is_err());
+}
+
+#[tokio::test]
+async fn per_account_limits_and_expired_grants_never_auto_assign_a_new_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Store::open(dir.path()).unwrap();
+    let active = tested(&db, GPU).await;
+    db.review(&active, BUILD, true, NOW).await.unwrap();
+    for index in 1..MAX_PAIRED {
+        tested(&db, &format!("{index:064x}")).await;
+    }
+    let pending = db.device(OTHER, pair_request(), NOW).await.unwrap();
+    assert_eq!(
+        db.owner("alice", claim(&pending), NOW).await,
+        Err(StatusCode::TOO_MANY_REQUESTS)
+    );
+    // Refused claims don't consume the code. Bind this one to the other account.
+    let other = db.owner("bob", claim(&pending), NOW).await.unwrap();
+    let other_id = other["device"]["id"].as_str().unwrap();
+    let later = NOW + DEVICE_TTL - 10;
+    db.device(OTHER, json!({"action":"test","ms":300000}), later)
+        .await
+        .unwrap();
+    let expired = NOW + DEVICE_TTL;
+    assert_eq!(db.authorize(GPU, expired).await, Err(StatusCode::GONE));
+    assert_eq!(
+        db.review(other_id, BUILD, true, expired).await,
+        Err(CONFLICT)
+    );
+    db.review(&active, BUILD, false, expired).await.unwrap();
+    assert!(!db.legacy().await);
+    db.review(other_id, BUILD, true, expired).await.unwrap();
+    assert_eq!(db.authorize(OTHER, expired).await.unwrap().0, other_id);
+}

@@ -78,6 +78,41 @@ Set `EKZA_HALL_GUIDE_PROXY_CORS=1` when the edge already handles
 preflight and sets credentialed CORS headers. The guide still checks the
 exact browser origin on each request.
 
+### Ekza Compute device pilot
+
+Enabling the public guide also enables the [owner console and agent](https://github.com/ekza-space/space/blob/main/docs/compute/connect.md).
+Serve the console on an allowed Socket.IO origin and proxy its same-origin
+`POST /api/v1/compute/owner` with the original Origin and bearer.
+The browser proves ownership through Registry. Devices use separate
+`/api/v1/compute/device` and `/api/v1/compute/worker` endpoints over HTTPS.
+Do not log request bodies, authorization headers or pairing codes.
+
+Keep `DATA_DIR/compute-devices.sqlite` private and persistent. Back it up with
+the SQLite backup API or with the server stopped, including its WAL files.
+It stores ownership, credential verifiers, grants and activity counters.
+Loss of this database also loses legacy retirement state. Remove the old
+worker file setting when retiring the fallback deployment permanently.
+
+Only one installation may serve the public Guide. Inspect the machine and
+verify the device ID and exact local model digest independently. Pairing,
+a self-reported test and a matching display name do not establish trust.
+Stop the prior worker before approving the new one. Run locally with the
+same DATA_DIR and service configuration as the server.
+
+```sh
+server compute-review approve DEVICE_ID MODEL_DIGEST
+server compute-review disable DEVICE_ID MODEL_DIGEST
+```
+
+Approval retires the legacy worker route even across restart, pause,
+revocation and disable. Disable releases the slot for the next review.
+Keep the private guide on loopback. If containers share the server's
+network namespace, stop the guide first and start it last. Verify both
+processes can reach the same loopback listener after every switch.
+
+Run `cargo build --locked --bin server` and `node e2e/compute-connect.mjs`
+for isolated enrollment, revocation and cutover checks.
+
 ## Demo planet studios
 
 The full site uses twelve separate `1/planet/<1..12>` presence channels.

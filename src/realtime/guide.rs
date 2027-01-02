@@ -55,7 +55,7 @@ impl Bridge {
         Self::new(port, key)
     }
 
-    fn new(port: u16, key: String) -> Option<Self> {
+    pub(super) fn new(port: u16, key: String) -> Option<Self> {
         if port == 0
             || key.is_empty()
             || key.len() > 256
@@ -115,6 +115,16 @@ impl Bridge {
     }
 
     async fn relay(&self, path: &str, owner: &str, body: Value) -> Result<Response, StatusCode> {
+        let data = self.relay_value(path, owner, body).await?;
+        Ok(([(header::CACHE_CONTROL, "no-store")], Json(data)).into_response())
+    }
+
+    pub(super) async fn relay_value(
+        &self,
+        path: &str,
+        owner: &str,
+        body: Value,
+    ) -> Result<Value, StatusCode> {
         // Long polls cannot occupy the slots needed for chat or history.
         let (slots, timeout, limit) = if path == "/guide/worker" {
             (&self.workers, 18, 32 * 1024)
@@ -148,7 +158,7 @@ impl Bridge {
         if !data.is_object() {
             return Err(StatusCode::BAD_GATEWAY);
         }
-        Ok(([(header::CACHE_CONTROL, "no-store")], Json(data)).into_response())
+        Ok(data)
     }
 }
 
@@ -183,13 +193,20 @@ fn is_token(value: &str) -> bool {
 const SPACE: &str = "https://space.ekza.io";
 const COOKIE: &str = "__Host-ekza_guide=";
 
-pub(super) fn routes(guide: Option<Arc<Bridge>>) -> Router {
+pub(super) fn routes(
+    guide: Option<Arc<Bridge>>,
+    registry: super::ekza::Registry,
+    dir: &std::path::Path,
+) -> std::io::Result<Router> {
     let Some(guide) = guide else {
-        return Router::new();
+        return Ok(Router::new());
     };
+    let devices = super::compute_devices::Devices::open(dir, registry, guide.clone())?;
     let worker_key = std::env::var_os("EKZA_HALL_WORKER_KEY_FILE").and_then(read_key);
     let proxy_cors = std::env::var("EKZA_HALL_GUIDE_PROXY_CORS").as_deref() == Ok("1");
-    build_routes(guide, worker_key, proxy_cors)
+    Ok(build_routes(guide, worker_key, proxy_cors)
+        .layer(Extension(devices.clone()))
+        .merge(devices.routes()))
 }
 
 fn build_routes(guide: Arc<Bridge>, worker_key: Option<String>, proxy_cors: bool) -> Router {
@@ -217,7 +234,7 @@ fn build_routes(guide: Arc<Bridge>, worker_key: Option<String>, proxy_cors: bool
     api.with_state(guide)
 }
 
-async fn payload(req: Request, limit: usize) -> Result<Value, StatusCode> {
+pub(super) async fn payload(req: Request, limit: usize) -> Result<Value, StatusCode> {
     let mime = req
         .headers()
         .get(header::CONTENT_TYPE)
@@ -311,6 +328,7 @@ async fn browser(State(guide): State<Arc<Bridge>>, req: Request) -> Result<Respo
 async fn worker(
     State(guide): State<Arc<Bridge>>,
     Extension(key): Extension<String>,
+    devices: Option<Extension<super::compute_devices::Devices>>,
     req: Request,
 ) -> Result<Response, StatusCode> {
     let headers = req.headers();
@@ -325,6 +343,9 @@ async fn worker(
         || !bool::from(key.as_bytes().ct_eq(supplied))
     {
         return Err(StatusCode::FORBIDDEN);
+    }
+    if let Some(Extension(devices)) = &devices {
+        devices.require_legacy().await?;
     }
     let body = payload(req, 16 * 1024).await?;
     if body["action"] == "gpuLoad" {
@@ -344,7 +365,12 @@ async fn worker(
         )
             .into_response());
     }
-    guide.relay("/guide/worker", "worker", body).await
+    let result = guide.relay("/guide/worker", "worker", body).await?;
+    // A long poll may span the instant when the reviewed device takes over.
+    if let Some(Extension(devices)) = devices {
+        devices.require_legacy().await?;
+    }
+    Ok(result)
 }
 
 pub(super) async fn reply(
@@ -537,7 +563,18 @@ mod tests {
     async fn browser_rejects_foreign_origins_identity_injection_and_malformed_requests() {
         let (guide, api, server) = fixture().await;
         let req = |action| api_request(action).header(header::ORIGIN, SPACE);
-        send(&routes(None), req("ticket"), json!({}), 404).await;
+        send(
+            &routes(
+                None,
+                super::super::ekza::Registry::new(String::new()),
+                std::path::Path::new("."),
+            )
+            .unwrap(),
+            req("ticket"),
+            json!({}),
+            404,
+        )
+        .await;
         send(&api, api_request("history"), json!({}), 403).await;
         let foreign = send(
             &api,

@@ -16,6 +16,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let config = Config::from_env()?;
     config.validate_storage()?;
+    if std::env::args().nth(1).as_deref() == Some("compute-review") {
+        return server::realtime::compute_devices::review(&config.data_dir).await;
+    }
     telemetry::init(&config);
 
     let state = AppState::new(config.clone());
