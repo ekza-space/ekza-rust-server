@@ -89,9 +89,26 @@ Do not log request bodies, authorization headers or pairing codes.
 
 Keep `DATA_DIR/compute-devices.sqlite` private and persistent. Back it up with
 the SQLite backup API or with the server stopped, including its WAL files.
-It stores ownership, credential verifiers, grants and activity counters.
+It stores ownership, credential verifiers, grants, activity counters and account points.
 Loss of this database also loses legacy retirement state. Remove the old
 worker file setting when retiring the fallback deployment permanently.
+
+The authenticated owner action `{"action":"list"}` returns `devices` and
+`points` with integer fields `total` and `today` (UTC), even with no devices.
+One point records one accepted non-null Guide result, including operator
+probes. Local checks, GPU utilization, duplicate submissions and failed
+attempts earn nothing. Points measure contributions only. They are not
+proof of publication, tokens or a redeemable balance. The device API
+only exposes that installation's own reply counter.
+
+First open imports retained reply counts (including unlinked or expired
+installations) into the total. Previously pruned records cannot be recovered.
+Daily counting starts at migration because prior replies lack timestamps.
+The v1 schema gains one row per contributing account and a trigger that
+credits positive reply increments in the same transaction. Points survive
+device removal and cleanup. For a binary rollback, keep this database in
+place. The preceding v1 binary continues to trigger credits but omits
+`points` from its responses.
 
 Only one installation may serve the public Guide. Inspect the machine and
 verify the device ID and exact local model digest independently. Pairing,

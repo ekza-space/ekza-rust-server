@@ -74,7 +74,7 @@ async fn pair_is_retryable_short_lived_consent_bound_and_single_use() {
         db.owner(stranger, json!({"action":"list"}), NOW + 602)
             .await
             .unwrap(),
-        json!({"devices":[]})
+        json!({"devices":[],"points":{"total":0,"today":0}})
     );
     for action in ["pause", "resume", "revoke"] {
         assert_eq!(
@@ -296,4 +296,110 @@ async fn per_account_limits_and_expired_grants_never_auto_assign_a_new_device() 
     assert!(!db.legacy().await);
     db.review(other_id, BUILD, true, expired).await.unwrap();
     assert_eq!(db.authorize(OTHER, expired).await.unwrap().0, other_id);
+}
+
+async fn points(db: &Store, owner: &str) -> Value {
+    db.owner(owner, json!({"action":"list"}), NOW)
+        .await
+        .unwrap()["points"]
+        .clone()
+}
+
+#[tokio::test]
+async fn points_import_v1_once_survive_old_writers_and_device_pruning() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Store::open(dir.path()).unwrap();
+    let a = tested(&db, GPU).await;
+    let b = tested(&db, OTHER).await;
+    db.owner("alice", json!({"action":"revoke","id":a}), NOW)
+        .await
+        .unwrap();
+    let pending = db.device(BUILD, pair_request(), NOW).await.unwrap();
+    db.owner("bob", claim(&pending), NOW).await.unwrap();
+    {
+        // Recreate the preceding binary's v1 layout in this disposable fixture.
+        let conn = db.0.lock().unwrap();
+        conn.execute_batch("DROP TRIGGER credit_replies; DROP TABLE owner_points;")
+            .unwrap();
+        conn.execute("UPDATE devices SET replies=5 WHERE id=?1", [&a])
+            .unwrap();
+        conn.execute(
+            "UPDATE devices SET replies=3,expires=?2 WHERE id=?1",
+            params![b, NOW],
+        )
+        .unwrap();
+        conn.execute("UPDATE devices SET replies=9 WHERE owner='bob'", [])
+            .unwrap();
+    }
+    drop(db);
+    let db = Store::open(dir.path()).unwrap();
+    assert_eq!(points(&db, "alice").await, json!({"total":8,"today":0}));
+    assert_eq!(points(&db, "bob").await, json!({"total":9,"today":0}));
+    drop(db);
+    {
+        // A v1 writer knows only the device counters and doesn't call Store::open.
+        let old = Connection::open(dir.path().join("compute-devices.sqlite")).unwrap();
+        let version: u32 = old
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+        old.execute("UPDATE devices SET replies=replies+1 WHERE owner='bob'", [])
+            .unwrap();
+        old.execute("UPDATE devices SET replies=replies WHERE owner='bob'", [])
+            .unwrap();
+    }
+    let db = Store::open(dir.path()).unwrap();
+    assert_eq!(points(&db, "alice").await, json!({"total":8,"today":0}));
+    assert_eq!(points(&db, "bob").await, json!({"total":10,"today":1}));
+    db.device(GPU, pair_request(), NOW + DEVICE_TTL + 1)
+        .await
+        .unwrap();
+    drop(db);
+    let db = Store::open(dir.path()).unwrap();
+    assert_eq!(
+        db.owner("alice", json!({"action":"list"}), NOW + DEVICE_TTL + 1)
+            .await
+            .unwrap(),
+        json!({"devices":[],"points":{"total":8,"today":0}})
+    );
+    assert_eq!(points(&db, "bob").await["total"], 10);
+}
+
+#[tokio::test]
+async fn points_only_credit_committed_results_and_roll_over_at_utc_midnight() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Store::open(dir.path()).unwrap();
+    let id = tested(&db, GPU).await;
+    assert_eq!(db.sample(&id, None, true, NOW).await, Err(DENIED));
+    db.review(&id, BUILD, true, NOW).await.unwrap();
+    db.sample(&id, Some(99), false, NOW).await.unwrap();
+    db.sample(&id, None, false, NOW).await.unwrap();
+    let aborted: Result<()> = db
+        .run(|conn| {
+            conn.execute("UPDATE devices SET replies=replies+1", [])
+                .map_err(storage)?;
+            Err(UNAVAILABLE)
+        })
+        .await;
+    assert_eq!(aborted, Err(UNAVAILABLE));
+    assert_eq!(points(&db, "alice").await, json!({"total":0,"today":0}));
+    db.sample(&id, None, true, NOW).await.unwrap();
+    db.sample(&id, None, true, NOW).await.unwrap();
+    assert_eq!(points(&db, "alice").await, json!({"total":2,"today":2}));
+    assert_eq!(points(&db, "bob").await, json!({"total":0,"today":0}));
+    let status = db
+        .device(GPU, json!({"action":"status"}), NOW)
+        .await
+        .unwrap();
+    assert!(status.get("points").is_none() && status["device"].get("points").is_none());
+    db.0.lock()
+        .unwrap()
+        .execute("UPDATE owner_points SET day=date('now','-1 day')", [])
+        .unwrap();
+    assert_eq!(points(&db, "alice").await, json!({"total":2,"today":0}));
+    db.sample(&id, None, true, NOW).await.unwrap();
+    db.device(GPU, json!({"action":"revoke"}), NOW)
+        .await
+        .unwrap();
+    assert_eq!(points(&db, "alice").await, json!({"total":3,"today":1}));
 }

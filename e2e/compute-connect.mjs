@@ -185,7 +185,7 @@ try {
   await owner({ ...claim, allowGuide: false }, 403);
   assert.equal((await owner(claim)).device.state, 'paired');
   await owner(claim, 403, bob);
-  assert.deepEqual(await owner(list, 200, bob), { devices: [] });
+  assert.deepEqual(await owner(list, 200, bob), { devices: [], points: { total: 0, today: 0 } });
   await owner({ action: 'pause', id }, 403, bob);
   await worker(poll, 403);
   assert.equal((await device({ action: 'test', ms: 925 })).device.state, 'review');
@@ -198,6 +198,12 @@ try {
   await post('/api/v1/compute/worker', workerKey, poll, 403, compute);
   assert.equal((await device({ action: 'heartbeat' })).device.online, true);
   await worker({ action: 'gpuLoad', gpuPercent: 38 });
+  assert.deepEqual((await owner(list)).points, { total: 0, today: 0 });
+  upstream.waiting = { job: job() };
+  const failed = { action: 'result', id: (await worker(poll)).job.id, result: null };
+  assert.deepEqual(await worker(failed), { accepted: true });
+  assert.deepEqual(upstream.results.splice(0), [failed]);
+  assert.deepEqual((await owner(list)).points, { total: 0, today: 0 });
   const question = job();
   upstream.waiting = { job: question };
   assert.deepEqual(await worker(poll), { job: question });
@@ -206,7 +212,9 @@ try {
   assert.deepEqual(await worker(answer), { accepted: true });
   assert.deepEqual(await worker(answer), { accepted: false });
   assert.deepEqual(upstream.results, [answer]);
-  const [active] = (await owner(list)).devices;
+  const { devices: [active], points } = await owner(list);
+  assert.deepEqual(points, { total: 1, today: 1 });
+  assert.deepEqual((await owner(list, 200, bob)).points, { total: 0, today: 0 });
   assert.equal(active.replies, 1);
   assert.equal(active.gpuPercent, 38);
   console.log('PASS operator cutover during legacy poll, one answer, replay protection and telemetry');
@@ -238,6 +246,7 @@ try {
   assert.equal((await owner(list)).devices[0].replies, 1);
   assert.deepEqual(await worker(poll), { job: null });
   await owner({ action: 'revoke', id });
+  assert.equal((await owner(list)).points.total, 1, 'unlink preserves credits after restart');
   await worker(poll, 410);
   await legacy(poll, 403);
   assert.deepEqual(upstream.results, [answer]);

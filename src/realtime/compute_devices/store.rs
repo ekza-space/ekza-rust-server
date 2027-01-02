@@ -267,6 +267,35 @@ impl Store {
             }
             _ => return Err(rusqlite::Error::InvalidQuery),
         }
+        // Additive extension to v1. The table itself marks the one-time backfill.
+        // Old binaries can still open this DB and their reply updates fire the
+        // same trigger. Historical counters have no reliable acceptance date.
+        if !tx.table_exists(None, "owner_points")? {
+            tx.execute_batch(
+                "CREATE TABLE owner_points (
+                    owner TEXT PRIMARY KEY NOT NULL,
+                    total INTEGER NOT NULL CHECK(typeof(total)='integer' AND total>0),
+                    day TEXT, today INTEGER NOT NULL CHECK(today BETWEEN 0 AND total)
+                 ) WITHOUT ROWID;
+                 INSERT INTO owner_points(owner,total,day,today)
+                    SELECT owner,SUM(replies),NULL,0 FROM devices
+                    WHERE owner IS NOT NULL AND replies>0 GROUP BY owner;",
+            )?;
+        }
+        // Never rebuild from the device list after revocation or pruning. UTC
+        // comes from the database, independent of the worker and browser clocks.
+        tx.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS credit_replies AFTER UPDATE OF replies ON devices
+             WHEN NEW.owner IS NOT NULL AND NEW.replies>OLD.replies
+             BEGIN
+               INSERT INTO owner_points(owner,total,day,today)
+                 VALUES(NEW.owner,NEW.replies-OLD.replies,date('now'),NEW.replies-OLD.replies)
+               ON CONFLICT(owner) DO UPDATE SET
+                 total=total+excluded.total,
+                 today=excluded.today+CASE WHEN day=excluded.day THEN today ELSE 0 END,
+                 day=excluded.day;
+             END;",
+        )?;
         tx.commit()?;
         Ok(Self(Arc::new(Mutex::new(db))))
     }
@@ -362,12 +391,22 @@ impl Store {
                 ))
                     .map_err(storage)?;
                 let devices = query
-                    .query_map([owner], Device::read)
+                    .query_map([&owner], Device::read)
                     .map_err(storage)?
                     .map(|r| r.map(|d| d.view(now)))
                     .collect::<rusqlite::Result<Vec<_>>>()
                     .map_err(storage)?;
-                Ok(json!({"devices":devices}))
+                let (total, today) = db
+                    .query_row(
+                        "SELECT total,CASE WHEN day=date('now') THEN today ELSE 0 END
+                         FROM owner_points WHERE owner=?1",
+                        [owner],
+                        |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?)),
+                    )
+                    .optional()
+                    .map_err(storage)?
+                    .unwrap_or_default();
+                Ok(json!({"devices":devices,"points":{"total":total,"today":today}}))
             }
             Owner::Preview { code } => {
                 Ok(json!({"device":Device::pending(db, &code, now)?.view(now)}))
