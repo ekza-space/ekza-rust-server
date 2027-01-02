@@ -101,14 +101,43 @@ attempts earn nothing. Points measure contributions only. They are not
 proof of publication, tokens or a redeemable balance. The device API
 only exposes that installation's own reply counter.
 
-First open imports retained reply counts (including unlinked or expired
-installations) into the total. Previously pruned records cannot be recovered.
-Daily counting starts at migration because prior replies lack timestamps.
-The v1 schema gains one row per contributing account and a trigger that
-credits positive reply increments in the same transaction. Points survive
-device removal and cleanup. For a binary rollback, keep this database in
-place. The preceding v1 binary continues to trigger credits but omits
-`points` from its responses.
+The same owner endpoint also supports three contribution actions. Account
+identity always comes from the authenticated Registry session.
+
+| Request | Response |
+| --- | --- |
+| `{"action":"history"}` | Private UTC calendar containing `through`, `since`, `undated` and `days` |
+| `{"action":"ranking"}` | Your `listed` status, `username`, `rank`, participant count `participants` and up to 100 `entries` |
+| `{"action":"setRanking","listed":true}` | Joins the ranking and returns the same view. Send `false` to leave |
+
+History spans 30 UTC dates ending on `through` (today by default).
+The ascending `days` array contains only dates with credits, each as
+`{"date":"2027-01-02","points":2}`. To page backwards, send `before`
+with the first date of the current window (`through` minus 29 days),
+even on a sparse page. Stop when that date reaches or precedes `since`.
+The cursor is an exclusive ISO calendar date (YYYY-MM-DD). Future dates,
+malformed cursors and pages ending before `since` return 400.
+`since` is the earliest tracked day, or today for an empty account.
+
+Participation is private by default. Joining requires a positive total and
+a Registry username matching `[a-zA-Z0-9][a-zA-Z0-9_.-]{2,30}`, otherwise
+the server returns 403. The private view shows the eligible name or null.
+Joining snapshots the verified username. A rename takes effect only after
+leaving and opting in again. Leaving deletes the listing and retains all
+credits. Each entry contains only `username`, `rank`, `total` and a viewer-
+specific boolean `me`. Equal totals share a competition rank. The caller
+receives their rank even outside the first 100, or null when unlisted.
+
+On first upgrade to points, retained replies (including revoked and
+expired devices) seed `owner_points`. Previously pruned records cannot be
+recovered. The calendar upgrade copies the last recorded UTC bucket,
+including a previous day's bucket, into `owner_point_days` exactly once.
+`owner_point_history` records the first tracked date and the fixed
+`undated` remainder. `owner_ranking` holds only opt-ins. These additions
+retain SQLite schema version 1. Both counters update atomically from
+the same positive device reply delta and survive device cleanup. For a
+binary rollback, keep this database in place. Earlier v1 writers still
+trigger both credits, even if they lack the newer read actions.
 
 Only one installation may serve the public Guide. Inspect the machine and
 verify the device ID and exact local model digest independently. Pairing,

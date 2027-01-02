@@ -176,7 +176,10 @@ async fn owner(State(Devices(api)): State<Devices>, req: Request) -> Result<Resp
     if matches!(body["action"].as_str(), Some("preview" | "claim")) {
         budget(&api.claims)?;
     }
-    Ok(reply(api.store.owner(account, body, now()).await?))
+    let username = session["account"]["username"].as_str();
+    Ok(reply(
+        api.store.account(account, username, body, now()).await?,
+    ))
 }
 
 #[derive(Deserialize)]

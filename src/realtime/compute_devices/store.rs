@@ -12,6 +12,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+mod contributions;
 #[cfg(test)]
 mod tests;
 
@@ -48,6 +49,13 @@ enum Worker {
 #[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
 enum Owner {
     List {},
+    History {
+        before: Option<String>,
+    },
+    Ranking {},
+    SetRanking {
+        listed: bool,
+    },
     Preview {
         code: String,
     },
@@ -296,6 +304,7 @@ impl Store {
                  day=excluded.day;
              END;",
         )?;
+        contributions::init(&tx)?;
         tx.commit()?;
         Ok(Self(Arc::new(Mutex::new(db))))
     }
@@ -377,13 +386,30 @@ impl Store {
         .await
     }
 
-    pub(super) async fn owner(&self, account: &str, body: Value, now: u64) -> Result<Value> {
+    pub(super) async fn account(
+        &self,
+        account: &str,
+        username: Option<&str>,
+        body: Value,
+        now: u64,
+    ) -> Result<Value> {
         if account.is_empty() {
             return Err(DENIED);
         }
+        if body.get("before").is_some_and(Value::is_null) {
+            return Err(BAD);
+        }
+        let username = username
+            .filter(|name| contributions::safe(name))
+            .map(str::to_owned);
         let owner = account.to_owned();
         let op: Owner = serde_json::from_value(body).map_err(|_| BAD)?;
         self.run(move |db| match op {
+            Owner::History { before } => contributions::history(db, &owner, before.as_deref()),
+            Owner::Ranking {} => contributions::ranking(db, &owner, username.as_deref(), None),
+            Owner::SetRanking { listed } => {
+                contributions::ranking(db, &owner, username.as_deref(), Some(listed))
+            }
             Owner::List {} => {
                 let mut query = db
                     .prepare(&format!(

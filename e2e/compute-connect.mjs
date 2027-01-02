@@ -172,6 +172,17 @@ try {
   assert.equal(upstream.sessions, 0);
   await owner(list, 401, key());
   await post('/api/v1/compute/device', workerKey, { action: 'status' }, 403, space);
+  const history = { action: 'history' };
+  const ranking = { action: 'ranking' };
+  const joinRanking = { action: 'setRanking', listed: true };
+  await owner(history, 401, key());
+  await owner(ranking, 403, alice, 'https://invalid.example');
+  await owner(joinRanking, 403);
+  await owner({ ...joinRanking, username: 'Fake' }, 400);
+  await owner({ ...history, owner: accounts.get(bob).id }, 400);
+  await owner({ ...history, before: '2099-12-31' }, 400);
+  await device(history, 400);
+  await worker(ranking, 400);
   await legacy(poll);
   const pair = { action: 'pair', name: 'Local GPU', digest };
   const { code, id } = await device(pair);
@@ -219,6 +230,27 @@ try {
   assert.equal(active.gpuPercent, 38);
   console.log('PASS operator cutover during legacy poll, one answer, replay protection and telemetry');
 
+  const activity = await owner(history);
+  assert.match(activity.through, /^\d{4}-\d{2}-\d{2}$/);
+  assert.deepEqual(activity, {
+    through: activity.through, since: activity.through, undated: 0,
+    days: [{ date: activity.through, points: 1 }],
+  });
+  assert.deepEqual((await owner(history, 200, bob)).days, []);
+  assert.deepEqual(await owner(ranking), {
+    listed: false, username: 'Alice', rank: null, participants: 0, entries: [],
+  });
+  const published = await owner(joinRanking);
+  assert.deepEqual(published, {
+    listed: true, username: 'Alice', rank: 1, participants: 1,
+    entries: [{ username: 'Alice', rank: 1, total: 1, me: true }],
+  });
+  assert.deepEqual(await owner(ranking, 200, bob), {
+    listed: false, username: 'Bob', rank: null, participants: 1,
+    entries: [{ username: 'Alice', rank: 1, total: 1, me: false }],
+  });
+  console.log('PASS one dated credit, private history and opt-in by verified username');
+
   const pause = { action: 'pause', id };
   const resume = { action: 'resume', id };
   await interruptPoll(worker, async () => {
@@ -247,6 +279,11 @@ try {
   assert.deepEqual(await worker(poll), { job: null });
   await owner({ action: 'revoke', id });
   assert.equal((await owner(list)).points.total, 1, 'unlink preserves credits after restart');
+  assert.deepEqual((await owner(history)).days, activity.days);
+  assert.deepEqual(await owner(ranking), published);
+  assert.deepEqual((await owner({ action: 'setRanking', listed: false })).entries, []);
+  assert.equal((await owner(ranking, 200, bob)).participants, 0);
+  assert.equal((await owner(list)).points.total, 1, 'opt-out keeps all credits');
   await worker(poll, 410);
   await legacy(poll, 403);
   assert.deepEqual(upstream.results, [answer]);

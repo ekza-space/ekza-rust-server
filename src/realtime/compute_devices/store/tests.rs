@@ -1,5 +1,11 @@
 use super::*;
 
+impl Store {
+    async fn owner(&self, account: &str, body: Value, now: u64) -> Result<Value> {
+        self.account(account, Some(account), body, now).await
+    }
+}
+
 const NOW: u64 = 1_800_000_000;
 const GPU: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -319,8 +325,12 @@ async fn points_import_v1_once_survive_old_writers_and_device_pruning() {
     {
         // Recreate the preceding binary's v1 layout in this disposable fixture.
         let conn = db.0.lock().unwrap();
-        conn.execute_batch("DROP TRIGGER credit_replies; DROP TABLE owner_points;")
-            .unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER log_replies; DROP TABLE owner_point_days;
+            DROP TABLE owner_point_history; DROP TABLE owner_ranking;
+            DROP TRIGGER credit_replies; DROP TABLE owner_points;",
+        )
+        .unwrap();
         conn.execute("UPDATE devices SET replies=5 WHERE id=?1", [&a])
             .unwrap();
         conn.execute(
@@ -402,4 +412,226 @@ async fn points_only_credit_committed_results_and_roll_over_at_utc_midnight() {
         .await
         .unwrap();
     assert_eq!(points(&db, "alice").await, json!({"total":3,"today":1}));
+}
+
+fn date(db: &Store, offset: i32) -> String {
+    db.0.lock()
+        .unwrap()
+        .query_row("SELECT date('now',?1||' days')", [offset], |r| r.get(0))
+        .unwrap()
+}
+
+async fn calendar(db: &Store, owner: &str) -> Value {
+    db.owner(owner, json!({"action":"history"}), NOW)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn calendar_imports_the_last_retained_utc_bucket_once_and_keeps_old_totals() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Store::open(dir.path()).unwrap();
+    let id = tested(&db, GPU).await;
+    db.review(&id, BUILD, true, NOW).await.unwrap();
+    let today = date(&db, 0);
+    let yesterday = date(&db, -1);
+    // Stand in for a points-only v1 database before the calendar update.
+    db.0.lock()
+        .unwrap()
+        .execute_batch(
+            "DROP TRIGGER log_replies; DROP TABLE owner_point_days;
+         DROP TABLE owner_point_history; DROP TABLE owner_ranking;
+         INSERT INTO owner_points VALUES('alice',8,date('now','-1 day'),3),
+            ('bob',10,date('now'),2),('carol',6,NULL,0);",
+        )
+        .unwrap();
+    drop(db);
+    let db = Store::open(dir.path()).unwrap();
+    assert_eq!(
+        calendar(&db, "alice").await,
+        json!({"since":yesterday,"through":today,"undated":5,"days":[{"date":yesterday,"points":3}]})
+    );
+    assert_eq!(
+        calendar(&db, "bob").await,
+        json!({"since":today,"through":today,"undated":8,"days":[{"date":today,"points":2}]})
+    );
+    assert_eq!(
+        calendar(&db, "carol").await,
+        json!({"since":today,"through":today,"undated":6,"days":[]})
+    );
+    assert_eq!(
+        calendar(&db, "new").await,
+        json!({"since":today,"through":today,"undated":0,"days":[]})
+    );
+    db.sample(&id, None, true, NOW).await.unwrap();
+    db.sample(&id, None, true, NOW).await.unwrap();
+    db.sample(&id, Some(80), false, NOW).await.unwrap();
+    db.device(GPU, json!({"action":"revoke"}), NOW)
+        .await
+        .unwrap();
+    db.device(GPU, pair_request(), NOW + DEVICE_TTL + 1)
+        .await
+        .unwrap();
+    drop(db);
+    let db = Store::open(dir.path()).unwrap();
+    assert_eq!(points(&db, "alice").await, json!({"total":10,"today":2}));
+    assert_eq!(
+        calendar(&db, "alice").await,
+        json!({"since":yesterday,"through":today,"undated":5,
+        "days":[{"date":yesterday,"points":3},{"date":today,"points":2}]})
+    );
+}
+
+#[tokio::test]
+async fn calendar_is_private_and_pages_by_thirty_dates_not_credit_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Store::open(dir.path()).unwrap();
+    db.0.lock()
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO owner_point_history VALUES('alice',date('now','-30 days'),4);
+         INSERT INTO owner_point_days VALUES
+            ('alice',date('now','-30 days'),2),('alice',date('now','-29 days'),3),
+            ('alice',date('now'),1),('bob',date('now'),88);",
+        )
+        .unwrap();
+    let first = calendar(&db, "alice").await;
+    assert_eq!(
+        first["days"],
+        json!([{"date":date(&db,-29),"points":3},{"date":date(&db,0),"points":1}])
+    );
+    let second = db
+        .owner(
+            "alice",
+            json!({"action":"history","before":date(&db,-29)}),
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        second,
+        json!({"since":date(&db,-30),"through":date(&db,-30),"undated":4,
+        "days":[{"date":date(&db,-30),"points":2}]})
+    );
+    for before in [
+        json!(null),
+        json!(false),
+        json!("2025-02-29"),
+        json!("bad"),
+        json!(date(&db, 1)),
+        json!(date(&db, -30)),
+    ] {
+        assert_eq!(
+            db.owner("alice", json!({"action":"history","before":before}), NOW)
+                .await,
+            Err(BAD)
+        );
+    }
+    for body in [
+        json!({"action":"history","owner":"bob"}),
+        json!({"action":"ranking","id":"bob"}),
+        json!({"action":"setRanking","listed":true,"username":"other"}),
+        json!({"action":"setRanking","listed":"false"}),
+    ] {
+        assert_eq!(db.owner("alice", body, NOW).await, Err(BAD));
+    }
+    for op in ["history", "ranking", "setRanking"] {
+        assert_eq!(db.device(GPU, json!({"action":op}), NOW).await, Err(BAD));
+    }
+}
+
+#[tokio::test]
+async fn ranking_is_private_by_default_requires_credits_and_freezes_the_verified_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Store::open(dir.path()).unwrap();
+    let join = json!({"action":"setRanking","listed":true});
+    let leave = json!({"action":"setRanking","listed":false});
+    let board = json!({"action":"ranking"});
+    assert_eq!(db.owner("alice", join.clone(), NOW).await, Err(DENIED));
+    let id = tested(&db, GPU).await;
+    db.review(&id, BUILD, true, NOW).await.unwrap();
+    db.sample(&id, None, true, NOW).await.unwrap();
+    assert_eq!(
+        db.owner("alice", board.clone(), NOW).await.unwrap(),
+        json!({"listed":false,"username":"alice","rank":null,"participants":0,"entries":[]})
+    );
+    for unsafe_name in [
+        None,
+        Some("bad@name"),
+        Some("a@example.org"),
+        Some("bad name"),
+        Some("someone\n"),
+        Some(GPU),
+        Some("_name"),
+        Some("<html>"),
+    ] {
+        assert_eq!(
+            db.account("alice", unsafe_name, join.clone(), NOW).await,
+            Err(DENIED)
+        );
+        assert_eq!(
+            db.account("alice", unsafe_name, board.clone(), NOW)
+                .await
+                .unwrap()["username"],
+            Value::Null
+        );
+    }
+    let public = db
+        .account("alice", Some("Kit.2-x_0"), join.clone(), NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        public,
+        json!({"listed":true,"username":"Kit.2-x_0","rank":1,"participants":1,
+        "entries":[{"username":"Kit.2-x_0","rank":1,"total":1,"me":true}]})
+    );
+    drop(db);
+    let db = Store::open(dir.path()).unwrap();
+    assert_eq!(
+        db.account("alice", Some("changed"), join, NOW)
+            .await
+            .unwrap(),
+        public
+    );
+    assert_eq!(
+        db.owner("bob", board.clone(), NOW).await.unwrap(),
+        json!({"listed":false,"username":"bob","rank":null,"participants":1,
+        "entries":[{"username":"Kit.2-x_0","rank":1,"total":1,"me":false}]})
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            db.account("alice", None, leave.clone(), NOW).await.unwrap(),
+            json!({"listed":false,"username":null,"rank":null,"participants":0,"entries":[]})
+        );
+    }
+    assert_eq!(
+        db.owner("bob", board, NOW).await.unwrap()["participants"],
+        0
+    );
+    assert_eq!(points(&db, "alice").await["total"], 1);
+}
+
+#[tokio::test]
+async fn ranking_shares_ties_and_returns_own_place_beyond_the_first_hundred() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Store::open(dir.path()).unwrap();
+    db.0.lock().unwrap().execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<101)
+         INSERT INTO owner_points SELECT printf('user%03d',i),CASE WHEN i<3 THEN 42 ELSE 20 END,NULL,0 FROM n;
+         INSERT INTO owner_points VALUES('alice',1,NULL,0);
+         INSERT INTO owner_ranking SELECT owner,owner FROM owner_points;"
+    ).unwrap();
+    let view = db
+        .owner("alice", json!({"action":"ranking"}), NOW)
+        .await
+        .unwrap();
+    assert_eq!(view["participants"], 102);
+    assert_eq!(view["rank"], 102);
+    let entries = view["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 100);
+    assert_eq!(entries[0]["rank"], 1);
+    assert_eq!(entries[1]["rank"], 1);
+    assert_eq!(entries[2]["rank"], 3);
+    assert_eq!(entries[99]["username"], "user100");
+    assert!(entries.iter().all(|e| e["me"] == false));
 }
