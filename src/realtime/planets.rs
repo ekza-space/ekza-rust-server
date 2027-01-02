@@ -17,13 +17,13 @@ pub(super) fn valid_id(id: u8) -> bool {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Stroke {
+pub(super) struct Stroke {
     color: u8,
     width: u8,
     points: Vec<[u16; 2]>,
 }
 
-fn valid_art(lines: &[Stroke]) -> bool {
+pub(super) fn valid_art(lines: &[Stroke]) -> bool {
     lines.len() <= 256
         && lines.iter().map(|s| s.points.len()).sum::<usize>() <= MAX_POINTS
         && lines.iter().all(|s| {
@@ -41,13 +41,13 @@ fn valid_key(key: &str) -> bool {
 // Positions are quarter units. Keep the mural, deck edge and entry row clear.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Placement {
-    prop: String,
+pub(super) struct Placement {
+    pub(super) prop: String,
     x: i8,
     z: i8,
     turn: u8,
 }
-fn valid_layout(layout: &[Placement]) -> bool {
+pub(super) fn valid_layout(layout: &[Placement]) -> bool {
     layout.len() <= 18
         && layout.iter().all(|item| {
             (-32..=32).contains(&item.x)

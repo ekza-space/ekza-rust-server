@@ -90,6 +90,8 @@ async fn requires_key_rejects_personal_fields_and_saves_only_totals() {
         StatusCode::UNAUTHORIZED
     );
     assert!(!event(1, "#trail=user-data", 0).valid());
+    assert!(event(1, "home", 0).valid());
+    assert!(!event(1, "#home=user-data", 0).valid());
     assert_eq!(
         api.clone()
             .oneshot(visit(r#","name":"never"#))

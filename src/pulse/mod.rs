@@ -39,6 +39,7 @@ const WORLDS: &[&str] = &[
     "computronium",
     "planets",
     "planet",
+    "home",
     "world",
     "sandbox",
     "build",

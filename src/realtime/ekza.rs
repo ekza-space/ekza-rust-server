@@ -141,7 +141,7 @@ impl Registry {
         *cache = Some((Instant::now(), items.clone()));
         Ok(items)
     }
-    async fn session(&self, token: &str) -> Result<Value> {
+    pub(super) async fn session(&self, token: &str) -> Result<Value> {
         if !(32..=256).contains(&token.len()) {
             return Err(Failure(401, "Reconnect your Ekza account."));
         }

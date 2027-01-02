@@ -191,6 +191,35 @@ aliases through symbolic links. Only place reviewed static files in the
 public tree and keep links to private files out of it. Socket transport
 logs are limited to warnings and errors even with `RUST_LOG=trace`.
 
+### My Space
+
+A permanent home belongs to one verified Ekza account. The public client opens
+`/space/1#my-space`. Treat the random visit link as unlisted. It grants read
+access and live presence, even while the owner is offline. Anyone can forward it.
+It never grants editing rights. Keep links out of logs and analytics.
+
+1. With an active Ekza session, send `home request` with `{"op":"mine"}`.
+   The server resolves or creates one address and returns `{invite}`.
+2. Join `1/home/<invite>` using the regular room claim and wait for `presence ready`.
+   Guests can join existing homes without an account. Send `{op:"open",invite}`
+   for the layout, strokes, owner flag and revision. The legacy editor adapter
+   uses `room.id=1` and `until=0`. Neither field is a rental or an address.
+3. Save a full furniture layout with `{op:"furnish",invite,revision,layout}`
+   or a mural with `{op:"paint",invite,revision,strokes}`. Both advance one
+   shared revision. Refresh on `conflict` or `home changed`. The server checks
+   membership, Registry session, ownership, content bounds and prop access.
+   A Registry outage blocks writes. Do not retry a stale edit automatically.
+
+Keep `DATA_DIR/homes.sqlite` on a persistent private volume. Use a SQLite
+online backup or stop the service before copying the directory with its WAL
+files. Never replace current homes with an older backup during a code rollback.
+One-hour planet rentals have separate storage.
+
+For the isolated integration test, build the debug server with `cargo build
+--locked --bin server`, install the existing test packages in `e2e/`, then run
+`node e2e/my-space.mjs` from the repository root. The test starts its own
+loopback Registry and checks two profiles, a visitor, concurrent edits and a restart.
+
 Tests:
 
 ```bash

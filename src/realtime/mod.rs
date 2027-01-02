@@ -3,7 +3,8 @@
 //! Trust model
 //! - Wallet identity is proven by a server nonce (`auth`). Ekza account identity
 //!   uses separately consented Registry space-session tokens (`ekza request`).
-//!   Guests and account-only sockets may look, move and chat; they cannot edit.
+//!   Numbered rooms require wallet permissions to edit. A personal Home
+//!   has a separate invitation for visiting and Registry ownership for writes.
 //! - Room ids are space ids `1..=Config.total_spaces` read from the chain.
 //! - Room state writes require the caller to be the current NFT holder, an
 //!   on-chain editor, or a configured moderator — resolved via RPC and cached.
@@ -19,6 +20,7 @@ pub(crate) mod education;
 mod ekza;
 mod guest;
 mod guide;
+mod homes;
 mod life;
 mod piano;
 mod planets;
@@ -74,6 +76,7 @@ struct ClientsState {
     sandbox: Option<Arc<sandbox::Sandbox>>,
     life: life::Inbox,
     planets: Option<Arc<planets::Studios>>,
+    homes: Option<homes::Homes>,
     moderators: Arc<Vec<Pubkey>>,
     profiles: ekza::Profiles,
     registry: ekza::Registry,
@@ -88,6 +91,7 @@ enum PresenceRoom {
     Space(u32),
     World(u32, u8),
     Planet(u8),
+    Home(u128),
     Academy(&'static str),
 }
 
@@ -100,6 +104,9 @@ impl PresenceRoom {
             .into_iter()
             .find(|key| *key == room)
             .map(Self::Academy);
+        }
+        if let Some(invite) = raw.strip_prefix("1/home/") {
+            return homes::parse_invite(invite).map(Self::Home);
         }
         if let Some(number) = raw.strip_prefix("1/planet/") {
             let id = number.parse::<u8>().ok()?;
@@ -128,6 +135,7 @@ impl std::fmt::Display for PresenceRoom {
             Self::Space(id) => write!(f, "{id}"),
             Self::World(id, slot) => write!(f, "{id}/world/{slot}"),
             Self::Planet(id) => write!(f, "1/planet/{id}"),
+            Self::Home(id) => write!(f, "1/home/{id:032x}"),
             Self::Academy(room) => write!(f, "1/academy/{room}"),
         }
     }
@@ -151,6 +159,7 @@ struct ClientRecord {
     wardrobe_limits: crate::limits::TokenBucket,
     sandbox_limits: crate::limits::TokenBucket,
     planet_limits: crate::limits::TokenBucket,
+    home_limits: crate::limits::TokenBucket,
     life_limits: crate::limits::TokenBucket,
     study_limits: crate::limits::TokenBucket,
     piano: piano::Stream,
@@ -177,6 +186,7 @@ impl ClientRecord {
             study_limits: crate::limits::TokenBucket::new(8, 4.0),
             piano: Default::default(),
             planet_limits: crate::limits::TokenBucket::new(12, 3.0),
+            home_limits: crate::limits::TokenBucket::new(8, 1.0),
         }
     }
 }
@@ -253,6 +263,7 @@ impl ClientsState {
             sandbox: None,
             life: life::Inbox::default(),
             planets: None,
+            homes: None,
             moderators: Arc::new(moderators),
             profiles: ekza::Profiles::default(),
             registry: ekza::Registry::new(String::new()),
@@ -419,6 +430,7 @@ impl ClientsState {
                     // Wait for the first actual pose before rendering a world visitor.
                     PresenceRoom::World(_, _)
                     | PresenceRoom::Planet(_)
+                    | PresenceRoom::Home(_)
                     | PresenceRoom::Academy(_) => Vec::new(),
                 };
                 entry.info.rotation = 0.0;
@@ -536,6 +548,19 @@ impl ClientsState {
                     return Err(RoomErrorCode::InvalidRoom);
                 }
                 self.validate_room_id(1, raw).await?;
+            }
+            PresenceRoom::Home(invite) => {
+                if self.guest_rooms.is_some() {
+                    return Err(RoomErrorCode::InvalidRoom);
+                }
+                let homes = self.homes.as_ref().ok_or(RoomErrorCode::StorageFailed)?;
+                if !homes
+                    .exists(invite)
+                    .await
+                    .map_err(|_| RoomErrorCode::StorageFailed)?
+                {
+                    return Err(RoomErrorCode::InvalidRoom);
+                }
             }
             PresenceRoom::Planet(_) => {
                 if self.guest_rooms.is_some() || self.planets.is_none() {
@@ -1049,6 +1074,11 @@ pub async fn build_layer(
         state.sandbox = Some(Arc::new(sandbox::Sandbox::new(store)));
         let store = RoomStore::open_planets(&config.data_dir).await?;
         state.planets = Some(planets::Studios::start(store));
+        // A storage outage in personal homes must not disable unrelated rooms.
+        match homes::Homes::open(&config.data_dir) {
+            Ok(homes) => state.homes = Some(homes),
+            Err(_) => tracing::error!("personal home storage unavailable"),
+        }
     }
     let api = guide::routes(state.guide.clone().filter(|_| public_guide));
     let club = if state.guest_rooms.is_none() {
@@ -1119,6 +1149,7 @@ async fn prepare_socket(
         s.on("room program update", on_room_program_update);
         assets::listen(&s);
         s.on("planet request", planets::handle);
+        s.on("home request", homes::handle);
         s.on("sandbox sync", sandbox::sync);
         s.on("sandbox edit", sandbox::edit);
     }
@@ -1876,7 +1907,8 @@ async fn evict_superseded_presences(io: &SocketIo, room_id: PresenceRoom, supers
         }
     }
     for id in superseded {
-        tracing::info!(client_id = %id, %room_id, "duplicate browser presence superseded");
+        // The channel name can contain a bearer invitation.
+        tracing::info!(client_id = %id, "duplicate browser presence superseded");
         if let Err(err) = io.within(socket_room.clone()).emit("delete", &id).await {
             tracing::warn!(?err, "failed to emit delete for superseded presence");
         }
