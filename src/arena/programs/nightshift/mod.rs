@@ -503,6 +503,8 @@ mod tests {
         for (p, z) in m.players.iter_mut().zip([4., 3., -4., -5.]) {
             p.pos = Pos { x: 0., y: EYE, z };
         }
+        // Aim level so random spread after recoil cannot cross the head/body boundary.
+        m.players[0].pitch = 0.;
         m.shot(0);
         assert_eq!(m.players[2].hp, 100);
         for p in &mut m.players {
