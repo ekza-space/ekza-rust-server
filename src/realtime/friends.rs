@@ -1,6 +1,7 @@
 //! Reciprocal friendships. Registry authenticates both the account and its
 //! stable public tag. A handle is a label, never a relationship key.
 use super::{ekza, homes, ClientRecord, ClientsState};
+use crate::pulse::activity::Event;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use socketioxide::{
@@ -251,6 +252,11 @@ async fn execute(
                 &clients,
                 std::time::Instant::now(),
             )?;
+        }
+        match request.op {
+            Op::Play => Event::Invited.record(),
+            Op::JoinGame => Event::Accepted.record(),
+            _ => {}
         }
         Ok(outcome)
     })

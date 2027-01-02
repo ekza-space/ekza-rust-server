@@ -398,12 +398,26 @@ Set `EKZA_PULSE_KEY_FILE` to an absolute path to a read-only file containing
 32 random bytes encoded as 64 hex digits. Generate it with `openssl rand -hex 32`
 and restrict the file to the server user. Keep it outside the static and data
 directories. Omit the variable on guest servers and development environments
-to disable both routes. Rotate the key by replacing the file and restarting.
+to disable Pulse routes. Rotate the key by replacing the file and restarting.
 
 - `POST /api/v1/pulse/visit` accepts a JSON heartbeat from the hosted client.
   Only the production origin and the fixed device, language and world catalogs
   are accepted. Each request is at most 512 bytes. Counts are approximate
   browser telemetry. Never use them for billing, authorization or rewards.
+- `POST /api/v1/pulse/landing` accepts a 32-character lowercase hex page
+  code and one of `open`, `tour`, `classic`, `depart` from the two Ekza homepage
+  origins. Only the first 30 minutes can be joined to visits. A restart loses
+  unfinished joins. Space may send a day class, launch, ready time or startup
+  failure. No persistent visitor code is collected. Cohorts use complete UTC
+  days and remain null until an observation day is available.
+- Authenticated guide workers may send `{"action":"gpuLoad","gpuPercent":42}`
+  to the existing worker route. Enable `EKZA_HALL_GPU_INDEX=0` on a single
+  NVIDIA worker to sample its whole device every five seconds. Missing samples
+  are unknown. Latency histograms count successful replies. Queue occupancy
+  comes from Education independently of device utilization.
+- My Space events count committed writes and admitted visits, including
+  reconnects. Existing homes contribute to the current read-only inventory
+  only. No account or room identifier is added to the counters.
 - `GET /api/v1/pulse/report?hours=24` accepts 24, 168 or 720 UTC hourly bins,
   including the current partial hour. Use HTTPS with an Authorization Bearer
   header. The private dashboard sends that header and refreshes the report.

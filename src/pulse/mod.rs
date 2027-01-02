@@ -1,5 +1,8 @@
 //! Optional, anonymous usage counters. No shared account, room or socket state.
+pub(crate) mod activity;
+pub(crate) mod compute;
 mod counts;
+mod journey;
 mod store;
 
 use axum::{
@@ -35,6 +38,7 @@ const WORLDS: &[&str] = &[
     "duel",
     "forest",
     "nightshift",
+    "omoba",
     "games",
     "computronium",
     "planets",
@@ -70,12 +74,21 @@ struct Visit {
     lang: String,
     active: bool,
     elapsed: u64,
+    journey: Option<String>,
+    day: Option<journey::Day>,
+    launch: Option<bool>,
+    boot: Option<u64>,
+    failed: Option<bool>,
 }
 
 impl Visit {
     fn valid(&self) -> bool {
         self.id.len() == 32
             && self.id.bytes().all(|c| c.is_ascii_hexdigit())
+            && self.journey.as_deref().is_none_or(journey::valid)
+            && self.boot.is_none_or(|ms| ms <= 300_000)
+            && (self.launch == Some(true)
+                || (self.boot.is_none() && self.failed.is_none() && self.journey.is_none()))
             && self.seq > 0
             && self.elapsed <= 86_400_000
             && WORLDS.contains(&self.world.as_str())
@@ -84,7 +97,22 @@ impl Visit {
     }
 }
 
+// Single process-wide writer. Rooms never wait on persistence or on a report.
+// Disabled analytics and a saturated queue must not interfere with gameplay.
+static TELEMETRY: std::sync::OnceLock<mpsc::SyncSender<Message>> = std::sync::OnceLock::new();
+pub(crate) enum Metric {
+    Activity(activity::Event),
+    Compute(compute::Event),
+}
+pub(crate) fn record(event: Metric) {
+    if let Some(tx) = TELEMETRY.get() {
+        let _ = tx.try_send(Message::Metric(event));
+    }
+}
+
 enum Message {
+    Metric(Metric),
+    Landing(journey::Landing, oneshot::Sender<bool>),
     Visit(Visit, oneshot::Sender<bool>),
     Report(u64, oneshot::Sender<serde_json::Value>),
     Shutdown,
@@ -114,7 +142,9 @@ pub fn routes(data: &str) -> io::Result<(Router, Option<Worker>)> {
     if key.len() != 64 || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(io::Error::other("expected a 32-byte hex pulse key"));
     }
-    start(PathBuf::from(data).join("pulse"), key).map(|(r, w)| (r, Some(w)))
+    let (api, worker) = start(PathBuf::from(data).join("pulse"), key)?;
+    let _ = TELEMETRY.set(worker.0.clone());
+    Ok((api, Some(worker)))
 }
 
 fn start(root: PathBuf, key: String) -> io::Result<(Router, Worker)> {
@@ -132,6 +162,7 @@ fn start(root: PathBuf, key: String) -> io::Result<(Router, Worker)> {
         budget: Mutex::new((std::time::Instant::now(), 0)),
     });
     let r = Router::new()
+        .route("/api/v1/pulse/landing", post(landing))
         .route("/api/v1/pulse/visit", post(visit))
         .route("/api/v1/pulse/report", get(report))
         .layer(DefaultBodyLimit::max(512))
@@ -150,6 +181,30 @@ async fn visit(
     if !v.valid() {
         return StatusCode::BAD_REQUEST;
     }
+    ingest(api, |reply| Message::Visit(v, reply)).await
+}
+
+async fn landing(
+    State(api): State<Arc<Api>>,
+    headers: HeaderMap,
+    Json(event): Json<journey::Landing>,
+) -> StatusCode {
+    if !matches!(
+        headers.get(header::ORIGIN).and_then(|h| h.to_str().ok()),
+        Some("https://ekza.io" | "https://www.ekza.io")
+    ) {
+        return StatusCode::FORBIDDEN;
+    }
+    if !journey::valid(&event.id) {
+        return StatusCode::BAD_REQUEST;
+    }
+    ingest(api, |reply| Message::Landing(event, reply)).await
+}
+
+async fn ingest(
+    api: Arc<Api>,
+    message: impl FnOnce(oneshot::Sender<bool>) -> Message,
+) -> StatusCode {
     {
         let Ok(mut budget) = api.budget.lock() else {
             return StatusCode::SERVICE_UNAVAILABLE;
@@ -163,7 +218,7 @@ async fn visit(
         }
     }
     let (reply, rx) = oneshot::channel();
-    if api.tx.try_send(Message::Visit(v, reply)).is_err() {
+    if api.tx.try_send(message(reply)).is_err() {
         return StatusCode::SERVICE_UNAVAILABLE;
     }
     match rx.await {
@@ -205,6 +260,12 @@ async fn report(
     }
     match rx.await {
         Ok(mut body) => {
+            let dir = api.data.clone();
+            if let Ok(Some(value)) =
+                tokio::task::spawn_blocking(move || activity::inventory(&dir)).await
+            {
+                body["inventory"] = value;
+            }
             if let Ok(Ok(rows)) = tokio::task::spawn_blocking(move || {
                 crate::realtime::education::report(&api.data, range.hours)
             })

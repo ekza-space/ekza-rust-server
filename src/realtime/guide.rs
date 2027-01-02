@@ -1,6 +1,10 @@
 //! Optional loopback guide for Portal Hall. Only accepted, explicitly addressed
 //! chat reaches /reply. The optional HTTP endpoints never relay the roster.
 use super::{space_room_name, ChatBroadcast, ClientsState, PresenceRoom, MAX_CHAT_LEN};
+use crate::{
+    limits::TokenBucket,
+    pulse::compute::{self, Event},
+};
 use axum::{
     body::to_bytes,
     extract::{Request, State},
@@ -13,7 +17,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use socketioxide::{extract::SocketRef, SocketIo};
-use std::{io::Read, sync::Arc, time::Duration};
+use std::{
+    io::Read,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 use tower_http::cors::CorsLayer;
@@ -27,12 +35,14 @@ pub(super) struct Bridge {
     slots: Semaphore,
     browser: Semaphore,
     workers: Semaphore,
+    telemetry: Mutex<TokenBucket>,
 }
 
 #[derive(Deserialize)]
 struct Answer {
     message: String,
     action: Option<String>,
+    engine: Option<String>,
 }
 
 impl Bridge {
@@ -66,15 +76,21 @@ impl Bridge {
             slots: Semaphore::new(8),
             browser: Semaphore::new(16),
             workers: Semaphore::new(4),
+            telemetry: Mutex::new(TokenBucket::new(2, 0.5)),
         })
     }
 
-    async fn ask(&self, request: Value, chat: &ChatBroadcast) -> Option<Answer> {
+    fn prompt(request: &Value) -> Option<(&str, &str)> {
         let ticket = request.get("ticket")?.as_str()?;
         let lang = request.get("lang")?.as_str()?;
         if !is_token(ticket) || !matches!(lang, "en" | "ru" | "zh") {
             return None;
         }
+        Some((ticket, lang))
+    }
+
+    async fn ask(&self, request: &Value, chat: &ChatBroadcast) -> Option<Answer> {
+        let (ticket, lang) = Self::prompt(request)?;
         // Never enqueue a backlog of player messages during slow inference.
         let _slot = self.slots.try_acquire().ok()?;
         let res = self.client.post(self.url.clone())
@@ -310,9 +326,25 @@ async fn worker(
     {
         return Err(StatusCode::FORBIDDEN);
     }
-    guide
-        .relay("/guide/worker", "worker", payload(req, 16 * 1024).await?)
-        .await
+    let body = payload(req, 16 * 1024).await?;
+    if body["action"] == "gpuLoad" {
+        // This is a separate, optional heartbeat. Never consume a long-poll
+        // slot or pass samples to the chat service.
+        let percent = body["gpuPercent"]
+            .as_u64()
+            .filter(|&p| p <= 100 && body.as_object().is_some_and(|obj| obj.len() == 2))
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        if !guide.telemetry.lock().is_ok_and(|mut q| q.try_take()) {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        compute::record(Event::Gpu(percent as u8));
+        return Ok((
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"ok":true})),
+        )
+            .into_response());
+    }
+    guide.relay("/guide/worker", "worker", body).await
 }
 
 pub(super) async fn reply(
@@ -324,8 +356,9 @@ pub(super) async fn reply(
 ) {
     // Socket.IO already runs this handler in its own task. Release the
     // presence lock for the entire HTTP round trip, then target current members.
+    let started = Instant::now();
     let answer = match &state.guide {
-        Some(bridge) => bridge.ask(request, chat).await,
+        Some(bridge) => bridge.ask(&request, chat).await,
         None => None,
     };
     let _read = state.presence_transition.read().await;
@@ -344,8 +377,15 @@ pub(super) async fn reply(
             .await
             .is_ok()
         {
+            compute::record(Event::Guide {
+                kepos: answer.engine.as_deref() == Some("kepos"),
+                elapsed: started.elapsed(),
+            });
             return;
         }
+    }
+    if Bridge::prompt(&request).is_some() {
+        compute::record(Event::GuideUnavailable);
     }
     if matches!(state.get_with_room(&chat.id).await, Some((_, Some(HALL)))) {
         let _ = socket.emit(
@@ -591,6 +631,36 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn telemetry_requires_the_worker_key_and_an_anonymous_integer_even_while_polling() {
+        let (guide, api, server) = fixture().await;
+        let req = || {
+            api_request("worker")
+                .header(header::AUTHORIZATION, format!("Bearer {}", "a".repeat(64)))
+        };
+        let sample = |n: u32| json!({"action":"gpuLoad","gpuPercent":n});
+        send(&api, api_request("worker"), sample(50), 403).await;
+        send(&api, req().header(header::ORIGIN, SPACE), sample(50), 403).await;
+        send(&api, req().header(header::COOKIE, "x=y"), sample(50), 403).await;
+        let _polls = guide.workers.try_acquire_many(4).unwrap();
+        for bad in [
+            sample(101),
+            json!({"action":"gpuLoad"}),
+            json!({"action":"gpuLoad","gpuPercent":0.5}),
+            json!({"action":"gpuLoad","gpuPercent":"1"}),
+            json!({"action":"gpuLoad","gpuPercent":42,"id":"extra"}),
+        ] {
+            send(&api, req(), bad, 400).await;
+        }
+        for p in [0, 100] {
+            let r = send(&api, req(), sample(p), 200).await;
+            assert_eq!(r.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(content(r).await, json!({"ok":true}));
+        }
+        send(&api, req(), sample(50), 429).await;
+        server.abort();
+    }
+
     #[test]
     fn file_keys_accept_line_endings_and_reject_oversized_input() {
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -625,12 +695,13 @@ mod tests {
             assert_eq!(body, json!({
                 "ticket": "abcd".repeat(16), "lang":"ru", "messageId":"source", "message":"Котик, привет!"
             }));
-            Json(json!({"message":" Привет! ", "action":"map"}))
+            Json(json!({"message":" Привет! ", "action":"map", "engine":"kepos"}))
         }));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let answer = bridge.ask(request(), &chat()).await.unwrap();
+        let answer = bridge.ask(&request(), &chat()).await.unwrap();
         assert_eq!(answer.message, "Привет!");
         assert_eq!(answer.action.as_deref(), Some("map"));
+        assert_eq!(answer.engine.as_deref(), Some("kepos"));
         server.abort();
     }
 
@@ -646,24 +717,24 @@ mod tests {
                 post(|| async { Json(json!({"message":"ok", "extra":"x".repeat(4096)})) }),
             );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        assert!(bridge.ask(request(), &chat()).await.is_none());
+        assert!(bridge.ask(&request(), &chat()).await.is_none());
         bridge.url.set_path("/oversize");
-        assert!(bridge.ask(request(), &chat()).await.is_none());
+        assert!(bridge.ask(&request(), &chat()).await.is_none());
         bridge.url.set_path("/valid");
         for bad in [
             json!({"ticket":"abcd", "lang":"ru"}),
             json!({"ticket":"A".repeat(64), "lang":"ru"}),
             json!({"ticket":"a".repeat(64), "lang":"invalid"}),
         ] {
-            assert!(bridge.ask(bad, &chat()).await.is_none());
+            assert!(bridge.ask(&bad, &chat()).await.is_none());
         }
         let busy = bridge.slots.try_acquire_many(8).unwrap();
-        let answer = tokio::time::timeout(Duration::from_secs(1), bridge.ask(request(), &chat()))
+        let answer = tokio::time::timeout(Duration::from_secs(1), bridge.ask(&request(), &chat()))
             .await
             .unwrap();
         assert!(answer.is_none());
         drop(busy);
-        let answer = bridge.ask(request(), &chat()).await.unwrap();
+        let answer = bridge.ask(&request(), &chat()).await.unwrap();
         assert_eq!(answer.message, "ok");
         assert!(answer.action.is_none());
         server.abort();

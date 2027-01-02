@@ -5,6 +5,7 @@ use super::{
     planets::{valid_art, valid_layout, Placement, Stroke},
     props, space_room_name, ClientRecord, ClientsState, PresenceRoom, RoomErrorCode, Sid, SocketIo,
 };
+use crate::pulse::activity::Event;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -293,17 +294,19 @@ pub(super) async fn refresh_visits(state: &ClientsState, io: &SocketIo) {
     }
 }
 
-pub(super) fn ensure_home(db: &Connection, owner: &str) -> Result<()> {
+pub(super) fn ensure_home(db: &Connection, owner: &str) -> Result<bool> {
     db.execute(
         "INSERT INTO homes(owner, invite) VALUES (?1, ?2) ON CONFLICT(owner) DO NOTHING",
         params![owner, new_invite()],
     )
-    .map_err(|_| "storage")?;
-    Ok(())
+    .map(|rows| rows == 1)
+    .map_err(|_| "storage")
 }
 
 fn mine(db: &Connection, owner: &str) -> Result<Value> {
-    ensure_home(db, owner)?;
+    if ensure_home(db, owner)? {
+        Event::Created { by_friend: false }.record();
+    }
     let invite: String = db
         .query_row("SELECT invite FROM homes WHERE owner=?1", [owner], |row| {
             row.get(0)
@@ -399,6 +402,12 @@ fn apply(
         revision += 1;
     }
     tx.commit().map_err(|_| "storage")?;
+    if editing {
+        Event::Saved {
+            first: revision == 1,
+        }
+        .record();
+    }
     Ok((
         json!({
             "now":now_millis(),
@@ -534,7 +543,9 @@ pub(super) async fn handle(
     ack: AckSender,
     TryData(input): TryData<Request>,
 ) {
-    match execute(&state, &s.id.to_string(), input.ok()).await {
+    let input = input.ok();
+    let editing = matches!(input, Some(Request::Furnish { .. } | Request::Paint { .. }));
+    match execute(&state, &s.id.to_string(), input).await {
         Ok((response, changed)) => {
             let _ = ack.send(&response);
             if let Some(channel) = changed {
@@ -554,6 +565,13 @@ pub(super) async fn handle(
             }
         }
         Err(error) => {
+            if editing {
+                match error {
+                    "conflict" => Event::Conflict.record(),
+                    "storage" => Event::SaveFailure.record(),
+                    _ => {}
+                }
+            }
             let _ = ack.send(&json!({"error":error}));
         }
     }

@@ -88,17 +88,31 @@ pub(super) fn run(
     let started = Instant::now();
     let mut flushed = started;
     let mut saved = true;
+    let mut sampled_hour = None;
     loop {
         let msg = rx.recv_timeout(Duration::from_secs(1));
         let ts = now();
+        counts.tick(ts);
+        if sampled_hour != Some(ts / 3600) {
+            sampled_hour = Some(ts / 3600);
+            counts.product(ts / 3600);
+            counts.metric(
+                super::Metric::Activity(super::activity::Event::Coverage),
+                ts,
+            );
+        }
         match msg {
+            Ok(Message::Landing(event, reply)) => {
+                let _ = reply.send(counts.landing(event, ts));
+            }
+            Ok(Message::Metric(metric)) => counts.metric(metric, ts),
             Ok(Message::Visit(visit, reply)) => {
                 let _ = reply.send(counts.visit(visit, ts));
             }
             Ok(Message::Report(hours, reply)) => {
                 let _ = reply.send(counts.report(ts, hours, started.elapsed().as_secs(), saved));
             }
-            Err(RecvTimeoutError::Timeout) => counts.tick(ts),
+            Err(RecvTimeoutError::Timeout) => (),
             Ok(Message::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                 if let Err(e) = save(&mut counts, &root, ts) {
                     tracing::error!(%e,"pulse final save failed");

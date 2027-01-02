@@ -7,7 +7,7 @@ pub(crate) use archive::report;
 use archive::{now, Archive, Mode};
 
 use super::ClientsState;
-use crate::limits::TokenBucket;
+use crate::{limits::TokenBucket, pulse::compute};
 use ledger::Ledger;
 use rand::Rng;
 use serde::Deserialize;
@@ -212,6 +212,7 @@ struct Request {
     question: String,
     language: String,
     community: bool,
+    received: Instant, // Unlike queued, survives reviews and retries.
     queued: Instant,
     context: Vec<Value>,
     failed: Option<String>,
@@ -658,6 +659,7 @@ impl Pool {
                     language,
                     topic,
                     community,
+                    received: Instant::now(),
                     queued: Instant::now(),
                     failed: None,
                     context,
@@ -884,6 +886,7 @@ impl Pool {
                     let _ = s.emit("eduDone", &id);
                     return Ok(());
                 }
+                compute::record(compute::Event::Tutor(job.received.elapsed()));
                 if let Some(r) = &receipt {
                     if let Err(e) = self.db.delivered(&r.owner, &job.student, r.tokens) {
                         storage(e);
@@ -1112,11 +1115,27 @@ pub(super) fn register(io: &SocketIo, clients: ClientsState, root: &str) -> std:
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
-                if swept.elapsed() >= Duration::from_secs(1) {
+                let sample = swept.elapsed() >= Duration::from_secs(1);
+                if sample {
                     pool.sweep();
                     swept = Instant::now();
                 }
                 pool.dispatch();
+                if sample {
+                    // One eligible connection offers one lease slot. This
+                    // describes relay occupancy, never physical GPU load.
+                    let mut slots = 0;
+                    let mut busy = 0;
+                    for n in pool.nodes.iter().filter(|n| n.available()) {
+                        slots += 1;
+                        busy += usize::from(n.task.is_some());
+                    }
+                    compute::record(compute::Event::Relay {
+                        slots,
+                        busy,
+                        waiting: pool.queue.len(),
+                    });
+                }
             }
         })?;
     io.ns("/education", move |s: SocketRef| async move {

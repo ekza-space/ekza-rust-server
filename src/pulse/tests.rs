@@ -11,6 +11,11 @@ fn event(seq: u32, world: &str, elapsed: u64) -> Visit {
         device: "mobile".into(),
         active: true,
         elapsed,
+        journey: None,
+        day: None,
+        launch: None,
+        boot: None,
+        failed: None,
     }
 }
 
@@ -132,4 +137,108 @@ async fn requires_key_rejects_personal_fields_and_saves_only_totals() {
         .hours
         .is_empty());
     assert!(!file.exists());
+}
+#[test]
+fn joins_late_departure_once_and_credits_the_opening_hour() {
+    use journey::{Day, Landing, Stage};
+    let mut c = counts::Counts::default();
+    let landing = |stage| Landing {
+        id: "d".repeat(32),
+        stage,
+    };
+    c.landing(landing(Stage::Open), 3599);
+    c.landing(landing(Stage::Classic), 3600);
+    let sample = |seq, elapsed| Visit {
+        launch: Some(true),
+        journey: Some("d".repeat(32)),
+        boot: Some(10_001),
+        day: Some(Day::First),
+        ..event(seq, "hall", elapsed)
+    };
+    c.visit(sample(1, 0), 3601);
+    assert_eq!(c.hours[&0].product.as_ref().unwrap().ready, 0);
+    c.landing(landing(Stage::Depart), 3602);
+    c.landing(landing(Stage::Depart), 3603);
+    c.visit(sample(2, 30000), 3631);
+    c.visit(sample(3, 60000), 3661);
+    let p = c.hours[&0].product.as_ref().unwrap();
+    assert_eq!(
+        (p.open, p.tour, p.classic, p.depart, p.arrive, p.ready, p.minute),
+        (1, 0, 1, 1, 1, 1, 1)
+    );
+    let p = c.hours[&1].product.as_ref().unwrap();
+    assert_eq!(
+        (p.first, p.starts, p.playable, p.boot_ms, p.slow),
+        (1, 1, 1, 10001, 1)
+    );
+    c.landing(landing(Stage::Tour), 5400);
+    c.visit(
+        Visit {
+            day: Some(Day::D1),
+            ..event(1, "hall", 0)
+        },
+        86410,
+    );
+    assert_eq!(c.hours[&24].product.as_ref().unwrap().d1, 1);
+    assert_eq!(c.hours[&0].product.as_ref().unwrap().tour, 0);
+    assert!(!c
+        .report(5400, 24, 1, true)
+        .to_string()
+        .contains(&"d".repeat(32)));
+}
+
+#[test]
+fn complete_utc_cohorts_distinguish_zero_missing_and_pending() {
+    let mut c = counts::Counts::default();
+    for h in 0..(24 * 9) {
+        if h != 50 {
+            c.product(h);
+        }
+    }
+    c.product(0).first = 5;
+    c.product(24).first = 3;
+    c.product(24).day(journey::Day::D1);
+    c.product(72).first = 1;
+    c.product(24 * 8).day(journey::Day::D7);
+    let rows = journey::cohorts(&c.hours, 86400 * 9);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["d1"], 1);
+    assert_eq!(rows[0]["d7"], 0);
+    assert!(rows[1]["d1"].is_null());
+    assert_eq!(rows[1]["d7"], 1);
+    assert!(rows[2]["d7"].is_null());
+    let old: counts::Hour = serde_json::from_str(r#"{"sessions":2,"engaged":1,"session_ms":10,"peak":1,"worlds":{},"devices":{},"languages":{},"routes":{},"lengths":[2,0,0,0]}"#).unwrap();
+    assert!(old.product.is_none());
+}
+
+#[tokio::test]
+async fn landing_is_origin_scoped_and_persists_only_counters() {
+    let dir = tempfile::tempdir().unwrap();
+    let (api, worker) = start(dir.path().to_owned(), "c".repeat(64)).unwrap();
+    for (origin, extra, status) in [
+        ("https://space.ekza.io", "", 403),
+        ("https://ekza.io", r#","url":"forbidden""#, 422),
+        ("https://www.ekza.io", "", 204),
+        ("https://ekza.io", "", 204),
+    ] {
+        let request = Request::post("/api/v1/pulse/landing")
+            .header("origin", origin)
+            .header("content-type", "application/json")
+            .body(Body::from(format!(
+                r#"{{"id":"{}","stage":"open"{extra}}}"#,
+                "d".repeat(32)
+            )))
+            .unwrap();
+        assert_eq!(api.clone().oneshot(request).await.unwrap().status(), status);
+    }
+    worker.shutdown();
+    let file = std::fs::read_dir(dir.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let text = std::fs::read_to_string(file).unwrap();
+    assert!(text.contains(r#""open":1"#));
+    assert!(!text.contains(&"d".repeat(32)));
 }

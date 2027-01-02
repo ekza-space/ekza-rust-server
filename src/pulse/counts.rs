@@ -1,6 +1,6 @@
 //! A tab sends cumulative foreground time. The previous world owns the interval
 //! ending at a transition. Session IDs, sequences and timestamps never serialize.
-use super::Visit;
+use super::{journey, Visit};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -17,6 +17,12 @@ pub(super) struct World {
 
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub(super) struct Hour {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product: Option<journey::Product>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<super::activity::Activity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<super::compute::Compute>,
     pub sessions: u64,
     pub engaged: u64,
     pub session_ms: u64,
@@ -39,10 +45,15 @@ struct Tab {
     credited: u64,
     engaged: bool,
     burst: u8,
+    launch: Option<u64>,
+    ready: bool,
+    failed: bool,
+    day: Option<u64>,
 }
 
 #[derive(Default)]
 pub(super) struct Counts {
+    journeys: journey::Journeys,
     tabs: HashMap<String, Tab>,
     pub hours: BTreeMap<u64, Hour>,
     pub dirty: BTreeSet<u64>,
@@ -65,6 +76,36 @@ impl Counts {
         self.hours.entry(h).or_default()
     }
 
+    pub(super) fn product(&mut self, h: u64) -> &mut journey::Product {
+        self.hour(h).product.get_or_insert_with(Default::default)
+    }
+
+    pub fn landing(&mut self, event: journey::Landing, now: u64) -> bool {
+        self.tick(now);
+        let Some((hour, delta)) = self.journeys.landing(event, now) else {
+            return false;
+        };
+        if delta != 0 {
+            self.product(hour).apply(delta);
+        }
+        true
+    }
+
+    pub(super) fn metric(&mut self, metric: super::Metric, now: u64) {
+        use super::Metric;
+        let h = self.hour(now / 3600);
+        match metric {
+            Metric::Activity(event) => h
+                .activity
+                .get_or_insert_with(Default::default)
+                .apply(event, now),
+            Metric::Compute(event) => h
+                .compute
+                .get_or_insert_with(Default::default)
+                .apply(event, now),
+        }
+    }
+
     fn peak(&mut self, now: u64) {
         let n = self.online.values().sum::<u32>();
         let h = now / 3600;
@@ -78,6 +119,7 @@ impl Counts {
             return;
         }
         self.sampled = now;
+        self.journeys.expire(now);
         self.tabs.retain(|_, t| {
             let age = now.saturating_sub(t.seen);
             if t.active && (age >= ONLINE || now.saturating_sub(t.first) >= 86400) {
@@ -161,9 +203,48 @@ impl Counts {
                     credited: 0,
                     engaged: false,
                     burst: 1,
+                    launch: None,
+                    ready: false,
+                    failed: false,
+                    day: None,
                 }
             }
         };
+        if let Some(day) = v.day {
+            if v.active && tab.day != Some(now / 86400) {
+                self.product(h).day(day);
+                tab.day = Some(now / 86400);
+            }
+        }
+        if v.launch == Some(true) {
+            let start = *tab.launch.get_or_insert_with(|| {
+                self.product(h).starts += 1;
+                h
+            });
+            if !tab.ready {
+                let p = self.product(start);
+                if v.failed == Some(true) && !tab.failed {
+                    tab.failed = true;
+                    p.errors += 1;
+                }
+                if let Some(ms) = v.boot {
+                    tab.ready = true;
+                    p.playable += 1;
+                    p.boot_ms += ms;
+                    p.slow += u64::from(ms > 10_000);
+                }
+            }
+            if let Some(id) = v.journey {
+                if let Some((hour, delta)) =
+                    self.journeys
+                        .space(id, tab.ready, tab.credited >= 60_000, now)
+                {
+                    if delta != 0 {
+                        self.product(hour).apply(delta);
+                    }
+                }
+            }
+        }
         if !tab.engaged && destination(&v.world) {
             tab.engaged = true;
             self.hour(tab.started).engaged += 1;
@@ -189,7 +270,7 @@ impl Counts {
         let bins = self.hours.range(start..=end).collect::<BTreeMap<_, _>>();
         serde_json::json!({
             "now": now, "uptime": uptime, "latest": self.latest, "storage": saved,
-            "online": self.online, "hours": bins
+            "online": self.online, "hours": bins, "cohorts":journey::cohorts(&self.hours,now)
         })
     }
 }

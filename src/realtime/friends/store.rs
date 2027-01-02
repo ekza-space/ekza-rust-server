@@ -1,4 +1,5 @@
 use super::{homes, HashSet, Op, Player, Request, Result};
+use crate::pulse::activity::Event;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 
@@ -218,11 +219,14 @@ pub(super) fn apply(
             }
             // Friends can meet even if neither has opened My Space yet.
             // Allocate only after mutual consent and the owner's access check.
-            homes::ensure_home(&tx, &owner)?;
+            let created = homes::ensure_home(&tx, &owner)?;
             let visit = homes::channel_for(&tx, &owner)
                 .map_err(storage)?
                 .ok_or("visit_unavailable")?;
             tx.commit().map_err(storage)?;
+            if created {
+                Event::Created { by_friend: true }.record();
+            }
             return Ok(Outcome {
                 response: json!({"visit":visit}),
                 notify: HashSet::new(),
@@ -248,6 +252,9 @@ pub(super) fn apply(
     }
     let mut outcome = snapshot(&tx, &me.tag, online, request.op == Op::Settings)?;
     tx.commit().map_err(storage)?;
+    if request.op == Op::Accept {
+        Event::Friends.record();
+    }
     if request.op != Op::List {
         outcome.notify.insert(me.tag.clone());
         if let Some(other) = &request.tag {

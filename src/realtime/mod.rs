@@ -1643,6 +1643,14 @@ async fn on_join_space(
 
     evict_superseded_presences(&io, &state, room_id, superseded).await;
     s.join([socket_room.clone(), movement_room(room_id, compact_moves)]);
+    // Count admissions, including reconnects, rather than snapshot reads.
+    // Owners enter with the normal link; only a verified friend uses the alias.
+    if matches!(room_id, PresenceRoom::Home(_)) && previous_room != Some(room_id) {
+        crate::pulse::activity::Event::Arrived {
+            via_friend: home_invite.is_none(),
+        }
+        .record();
+    }
 
     let clients = state.snapshot_room(room_id).await;
     if let Err(err) = s.emit("existing clients", &clients) {
