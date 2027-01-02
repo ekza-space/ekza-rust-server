@@ -323,6 +323,14 @@ the pilot ID can be matched to the math room roster. At most 24 arenas
 with two pilots each live in memory. Leaving or disconnecting removes
 the pilot's arena. A server restart clears all matches.
 
+For a friend match send `act` with `kind: "party"`, the pilot name and a
+random 32-digit lowercase hexadecimal `key`. The first pilot waits up to
+two minutes. The second pilot using the same key joins that arena. Only
+participants see the arena in snapshots. A public join by number cannot
+claim a seat. Keep the key in memory and deliver it through the accepted
+game invitation. Treat it as a bearer credential. A match ends when a pilot
+disconnects, and a new match needs a fresh key.
+
 Clients receive an `arenas` snapshot with `rev` and `games` on connection
 and after each change. Ignore snapshots with older revisions. Emit `act`
 with `kind` set to `create` (name, level 1–3), `join` (name, id) or
@@ -424,6 +432,10 @@ Send `friends request` with the signed-in player's `accountId` and an operation.
 | `request`, `cancel`, `accept`, `decline`, `remove` | `tag` | Updated list after a permitted transition |
 | `settings` | `online`, `visits` (both booleans) | Updated list and settings |
 | `visit` | `tag` | `{visit}` for a confirmed friend who allows visitors |
+| `play` | `tag`, `game`, game-specific `arena` | Updated list with pending game invitations |
+| `join_game` | `invitation` | `{game, arena?}` for the intended recipient only |
+| `decline_game`, `cancel_game` | `invitation` | Recipient declines or sender cancels, returning the updated list |
+| `leave_game` | None | Cancels invitations sent from the current socket and returns the list |
 
 Only the recipient can accept. Pending and search results never receive global
 online presence or home addresses. Accepted friends see a single online flag
@@ -443,3 +455,23 @@ already has a guest link can still use it independently.
 The additive tables `friend_profiles`, `friend_links` and `home_channels`
 use the same private SQLite file and backup procedure as My Space. After a
 debug build, run `node e2e/friends.mjs` for a loopback-only simulation.
+
+#### Play together
+
+Send `play` to an accepted friend who is visibly online. For `nightshift`,
+use the current private lobby's logical `node.code` as `arena`. For `duel`,
+use the same random 32-character lowercase hex key at both seats. For `life`,
+omit `arena` to join the shared terrace. Never send a URL or seat credential.
+
+A directory response includes `games` only when invitations are pending.
+Each item has `id`, the other player's `tag`, `game`, `sent` and remaining
+`ttl` in seconds. Use the ID as `invitation` to respond. Only a successful
+`join_game` returns the lobby address and consumes the invitation. Both
+accounts are checked again at acceptance. A decline sends `game declined`
+with only the invitation ID to the originating socket.
+
+Invitations are kept in memory for up to two minutes. Send `leave_game`
+when the host leaves. Host disconnect, logout, removing a friend and server
+restart also revoke pending invitations. A sender can invite up to three
+friends at once, with one opponent per duel. Wait 15 seconds before sending
+another invitation to the same friend.

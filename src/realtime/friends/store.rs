@@ -127,6 +127,7 @@ pub(super) struct Outcome {
     pub response: Value,
     pub notify: HashSet<String>,
     pub revoke: bool,
+    pub declined: Option<(String, String, String)>,
 }
 
 fn snapshot(
@@ -185,6 +186,7 @@ fn snapshot(
             "settings":{"online":show,"visits":visits}}),
         notify,
         revoke: false,
+        declined: None,
     })
 }
 
@@ -225,9 +227,10 @@ pub(super) fn apply(
                 response: json!({"visit":visit}),
                 notify: HashSet::new(),
                 revoke: false,
+                declined: None,
             });
         }
-        Op::List => {}
+        Op::List | Op::Play | Op::JoinGame | Op::DeclineGame | Op::CancelGame | Op::LeaveGame => {}
         Op::Settings => {
             tx.execute(
                 "UPDATE friend_profiles SET show_online=?1,allow_visits=?2 WHERE tag=?3",

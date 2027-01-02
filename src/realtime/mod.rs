@@ -78,6 +78,7 @@ struct ClientsState {
     life: life::Inbox,
     planets: Option<Arc<planets::Studios>>,
     homes: Option<homes::Homes>,
+    invitations: Arc<std::sync::Mutex<friends::Games>>,
     moderators: Arc<Vec<Pubkey>>,
     profiles: ekza::Profiles,
     registry: ekza::Registry,
@@ -279,6 +280,7 @@ impl ClientsState {
             life: life::Inbox::default(),
             planets: None,
             homes: None,
+            invitations: Default::default(),
             moderators: Arc::new(moderators),
             profiles: ekza::Profiles::default(),
             registry: ekza::Registry::new(String::new()),
@@ -1920,6 +1922,7 @@ async fn on_disconnect(s: SocketRef, io: SocketIo, state: State<ClientsState>) {
     let id = s.id.to_string();
     let _presence_transition = state.presence_transition.write().await;
     let room_id = state.remove(&id).await;
+    friends::end_games(&state, &io, &id).await;
     let count = state.len().await;
     tracing::info!(client_id = %id, client_count = count, "client disconnected");
     if let Some(room_id) = room_id {

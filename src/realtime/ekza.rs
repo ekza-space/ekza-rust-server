@@ -595,6 +595,7 @@ async fn execute(state: &ClientsState, io: &SocketIo, id: &str, req: Request) ->
                 rec.ekza.session = Some(session.clone());
                 drop(clients);
                 if switching {
+                    super::friends::end_games(state, io, id).await;
                     super::homes::refresh_visits(state, io).await;
                 }
                 Ok(session)
@@ -695,6 +696,7 @@ async fn clear_account(state: &ClientsState, io: &SocketIo, id: &str) {
         rec.info.avatar = guest::DEFAULT.into();
         rec.info.avatar_height_scale = None;
     }
+    super::friends::end_games(state, io, id).await;
     super::homes::refresh_visits(state, io).await;
 }
 async fn broadcast(io: &SocketIo, state: &ClientsState, id: &str) {

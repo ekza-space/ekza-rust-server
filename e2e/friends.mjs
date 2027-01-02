@@ -214,7 +214,74 @@ try {
   await friends(bobAgain, 'visit', alice, 'visit_unavailable');
   await join(bobAgain, reopenedRoom, true);
   console.log('PASS stable identity after rename, blocked stale session, removal invalidates current and future visits');
+
+  disconnect();
+  await gameInvites();
 } finally {
   disconnect();
   await fixture.close();
+}
+
+async function gameInvites() {
+  const [host, peer, guest3, sameAccount] = await Promise.all([alice,bob,carlos,alice].map(connect));
+  const tag = bob.account.tag;
+  const arena = 'main.3PYQ4SWXE789';
+  const night = {tag, game:'nightshift', arena};
+  await friends(host, 'play', night, 'game_unavailable');
+  await friends(host, 'request', bob);
+  await friends(host, 'play', night, 'game_unavailable');
+  await friends(peer, 'accept', alice);
+  await friends(peer, 'settings', {online:false, visits:true});
+  await friends(host, 'play', night, 'game_unavailable');
+  await friends(peer, 'settings', settings);
+  const changed = event(peer, 'friends changed');
+  const sent = await friends(host, 'play', night);
+  assert.equal(await changed, true);
+  assert(!JSON.stringify(sent).includes(arena));
+  const [out] = sent.games;
+  assert.match(out.id, /^[0-9a-f]{32}$/);
+  assert(out.sent && out.tag === tag && out.game === 'nightshift' && out.ttl <= 120 && out.ttl > 110);
+  const invite = {invitation:out.id};
+  const inbox = await friends(peer);
+  assert(!JSON.stringify(inbox).includes(arena));
+  assert.deepEqual(inbox.games, [{...out, sent:false, tag:alice.account.tag, ttl:inbox.games[0].ttl}]);
+  assert.deepEqual(await friends(guest3), empty);
+  await friends(guest3, 'join_game', invite, 'invite_expired');
+  await friends(host, 'join_game', invite, 'invite_expired');
+  await friends(peer, 'cancel_game', invite, 'invite_expired');
+  alice.revoked = true;
+  await friends(peer, 'join_game', invite, 'invite_expired');
+  alice.revoked = false;
+  const secondDevice = await connect(bob);
+  const results = await Promise.all([peer,secondDevice].map(s =>
+    send(s, 'friends request', {accountId:s.accountId, op:'join_game', ...invite})));
+  assert.deepEqual(results.find(r => !r.error), {game:'nightshift', arena});
+  assert.equal(results.find(r => r.error)?.error, 'invite_expired');
+  await friends(host, 'play', night, 'rate_limited');
+  assert.equal((await friends(sameAccount)).games, undefined);
+  console.log('PASS visible friends only, private lobby address, authorized one-shot join across devices');
+
+  const duel = {tag:alice.account.tag, game:'duel', arena:'b'.repeat(32)};
+  const challenge = (await friends(secondDevice, 'play', duel)).games[0];
+  const declined = event(secondDevice, 'game declined');
+  await friends(sameAccount, 'decline_game', {invitation:challenge.id});
+  assert.equal(await declined, challenge.id);
+  await friends(sameAccount, 'join_game', {invitation:challenge.id}, 'invite_expired');
+  await friends(sameAccount, 'request', carlos);
+  await friends(guest3, 'accept', alice);
+  const shared = {game:'life', tag:carlos.account.tag};
+  const sentAgain = (await friends(sameAccount,'play',shared)).games[0];
+  const secondHost = await connect(alice);
+  assert.equal((await friends(secondHost,'leave_game')).games[0].id, sentAgain.id);
+  const cleared = event(guest3, 'friends changed');
+  sameAccount.disconnect();
+  assert.equal(await cleared,true);
+  await friends(guest3, 'join_game', {invitation:sentAgain.id}, 'invite_expired');
+  assert.equal((await friends(guest3)).games, undefined);
+  const pending = (await friends(guest3,'play',duel)).games[0];
+  const loggedOut = event(secondHost,'friends changed');
+  assert.equal((await send(guest3,'ekza request',{op:'logout'})).ok,true);
+  await loggedOut;
+  await friends(secondHost, 'join_game', {invitation:pending.id}, 'invite_expired');
+  console.log('PASS decline, sender socket binding, disconnect and logout invalidate remaining invites');
 }
