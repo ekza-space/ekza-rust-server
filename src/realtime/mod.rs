@@ -18,6 +18,7 @@ mod chess;
 mod duel;
 pub(crate) mod education;
 mod ekza;
+mod friends;
 mod guest;
 mod guide;
 mod homes;
@@ -148,6 +149,9 @@ struct ClientRecord {
     presence_token: Option<String>,
     motion: Option<Motion>,
     room_id: Option<PresenceRoom>,
+    // A home has one shared movement channel but two separate admission paths.
+    // The guest capability must only be echoed to the socket that supplied it.
+    home_invite: Option<u128>,
     latest_claim_id: u64,
     last_client_move_seq: u64,
     server_move_seq: u64,
@@ -160,18 +164,28 @@ struct ClientRecord {
     sandbox_limits: crate::limits::TokenBucket,
     planet_limits: crate::limits::TokenBucket,
     home_limits: crate::limits::TokenBucket,
+    friend_limits: crate::limits::TokenBucket,
     life_limits: crate::limits::TokenBucket,
     study_limits: crate::limits::TokenBucket,
     piano: piano::Stream,
 }
 
 impl ClientRecord {
+    fn wire_address(&self, room: PresenceRoom) -> String {
+        match (room, self.home_invite) {
+            (PresenceRoom::Home(_), Some(invite)) => format!("1/home/{invite:032x}"),
+            (PresenceRoom::Home(channel), None) => format!("1/visit/{channel:032x}"),
+            _ => room.to_string(),
+        }
+    }
+
     fn new() -> Self {
         Self {
             info: ClientInfo::default(),
             presence_token: None,
             motion: None,
             room_id: None,
+            home_invite: None,
             latest_claim_id: 0,
             last_client_move_seq: 0,
             server_move_seq: 0,
@@ -187,6 +201,7 @@ impl ClientRecord {
             piano: Default::default(),
             planet_limits: crate::limits::TokenBucket::new(12, 3.0),
             home_limits: crate::limits::TokenBucket::new(8, 1.0),
+            friend_limits: crate::limits::TokenBucket::new(10, 1.0),
         }
     }
 }
@@ -402,6 +417,7 @@ impl ClientsState {
         &self,
         id: &str,
         room_id: PresenceRoom,
+        home_invite: Option<u128>,
         presence_token: Option<String>,
         claim_id: Option<u64>,
     ) -> Option<(Option<PresenceRoom>, ClientInfo, Vec<String>)> {
@@ -419,6 +435,7 @@ impl ClientsState {
             if let Some(presence_token) = presence_token {
                 entry.presence_token = sanitize_presence_token(Some(&presence_token));
             }
+            entry.home_invite = home_invite;
             let previous_room = entry.room_id.replace(room_id);
             if previous_room != Some(room_id) {
                 entry.info.study = None;
@@ -554,13 +571,12 @@ impl ClientsState {
                     return Err(RoomErrorCode::InvalidRoom);
                 }
                 let homes = self.homes.as_ref().ok_or(RoomErrorCode::StorageFailed)?;
-                if !homes
-                    .exists(invite)
+                return homes
+                    .guest_channel(invite)
                     .await
                     .map_err(|_| RoomErrorCode::StorageFailed)?
-                {
-                    return Err(RoomErrorCode::InvalidRoom);
-                }
+                    .map(PresenceRoom::Home)
+                    .ok_or(RoomErrorCode::InvalidRoom);
             }
             PresenceRoom::Planet(_) => {
                 if self.guest_rooms.is_some() || self.planets.is_none() {
@@ -1150,6 +1166,7 @@ async fn prepare_socket(
         assets::listen(&s);
         s.on("planet request", planets::handle);
         s.on("home request", homes::handle);
+        s.on("friends request", friends::handle);
         s.on("sandbox sync", sandbox::sync);
         s.on("sandbox edit", sandbox::edit);
     }
@@ -1375,11 +1392,15 @@ async fn on_chat_message(
     // Lock membership through the broadcast. Legacy clients omit the expected
     // room and the ack callback. Their previous broadcast contract still works.
     let _presence_read = state.presence_transition.read().await;
-    let Some((info, Some(room_id))) = state.get_with_room(&id).await else {
+    let Some((info, room_id, room_id_text)) =
+        state.inner.read().await.get(&id).and_then(|client| {
+            let room = client.room_id?;
+            Some((client.info.clone(), room, client.wire_address(room)))
+        })
+    else {
         let _ = ack.send(&json!({"ok": false, "error": "wrong_room"}));
         return;
     };
-    let room_id_text = room_id.to_string();
     if expected_room
         .as_ref()
         .is_some_and(|room| room != &room_id_text)
@@ -1397,7 +1418,7 @@ async fn on_chat_message(
         return;
     }
     tracing::debug!(client_id = %id, len = message.len(), "chat message");
-    let payload = ChatBroadcast {
+    let mut payload = ChatBroadcast {
         id,
         room_id: room_id_text,
         message_id: format!("{:032x}", rand::random::<u128>()),
@@ -1405,7 +1426,16 @@ async fn on_chat_message(
         message,
         wallet: info.wallet,
     };
-    if let Err(err) = s
+    if matches!(room_id, PresenceRoom::Home(_)) {
+        // Never forward the sender's guest credential to a friend visit.
+        let clients = state.inner.read().await;
+        for (peer, record) in clients.iter().filter(|(_, c)| c.room_id == Some(room_id)) {
+            if let Some(socket) = peer.parse::<Sid>().ok().and_then(|sid| io.get_socket(sid)) {
+                payload.room_id = record.wire_address(room_id);
+                let _ = socket.emit("chat message", &payload);
+            }
+        }
+    } else if let Err(err) = s
         .within(space_room_name(room_id))
         .emit("chat message", &payload)
         .await
@@ -1456,7 +1486,7 @@ async fn on_set_user_data(
     let Some(room_id) = room_id else {
         return;
     };
-    evict_superseded_presences(&io, room_id, superseded).await;
+    evict_superseded_presences(&io, &state, room_id, superseded).await;
     let payload = NewUserBroadcast { id, user_data };
     if let Err(err) = s
         .to(space_room_name(room_id))
@@ -1559,17 +1589,42 @@ async fn on_join_space(
         emit_room_claim_error(&s, raw, RoomErrorCode::RateLimited, claim_id);
         return;
     }
-    let room_id = match state.parse_presence_room(&raw).await {
-        Ok(room_id) => room_id,
+    // Resolve public room references or verify a friend's session before
+    // locking membership. Never hold the presence lock across a network call.
+    let resolved = if let Some(code) = raw.strip_prefix("1/visit/") {
+        homes::verify_visitor(&state, &id, code)
+            .await
+            .map(|(channel, actor)| (PresenceRoom::Home(channel), Some(actor)))
+    } else {
+        state
+            .parse_presence_room(&raw)
+            .await
+            .map(|room| (room, None))
+    };
+    let (room_id, visitor) = match resolved {
+        Ok(room) => room,
         Err(code) => {
             emit_room_claim_error(&s, raw, code, claim_id);
             return;
         }
     };
+    let _visits = if let (PresenceRoom::Home(channel), Some(actor)) = (room_id, visitor) {
+        let Some(homes) = &state.homes else { return };
+        let guard = homes.visits.lock().await;
+        if let Err(code) = homes::admit_visitor(&state, &id, channel, actor).await {
+            emit_room_claim_error(&s, raw, code, claim_id);
+            return;
+        }
+        Some(guard)
+    } else {
+        None
+    };
     let presence_transition = state.presence_transition.write().await;
+    let home_invite = raw.strip_prefix("1/home/").and_then(homes::parse_invite);
     let socket_room = space_room_name(room_id);
-    let Some((previous_room, user_data, superseded)) =
-        state.set_room(&id, room_id, presence_token, claim_id).await
+    let Some((previous_room, user_data, superseded)) = state
+        .set_room(&id, room_id, home_invite, presence_token, claim_id)
+        .await
     else {
         return;
     };
@@ -1584,7 +1639,7 @@ async fn on_join_space(
         }
     }
 
-    evict_superseded_presences(&io, room_id, superseded).await;
+    evict_superseded_presences(&io, &state, room_id, superseded).await;
     s.join([socket_room.clone(), movement_room(room_id, compact_moves)]);
 
     let clients = state.snapshot_room(room_id).await;
@@ -1594,7 +1649,11 @@ async fn on_join_space(
     if let Err(err) = s.emit(
         "presence ready",
         &PresenceReadyBroadcast {
-            room_id: room_id.to_string(),
+            room_id: if matches!(room_id, PresenceRoom::Home(_)) {
+                raw
+            } else {
+                room_id.to_string()
+            },
             claim_id,
         },
     ) {
@@ -1629,14 +1688,31 @@ async fn on_leave_space(
 ) {
     let Ok(payload) = payload else { return };
     let (raw, claim_id) = payload.into_parts();
-    let Some(room_id) = PresenceRoom::parse(&raw) else {
-        return;
-    };
     let id = s.id.to_string();
     let _presence_transition = state.presence_transition.write().await;
+    // A user can close a visit while the Registry check is still pending.
+    // Cancel that claim even if there is no active home membership yet.
     if !state.note_presence_claim(&id, claim_id).await {
         return;
     }
+    let room_id = if raw.starts_with("1/home/") || raw.starts_with("1/visit/") {
+        let clients = state.inner.read().await;
+        let Some(client) = clients.get(&id) else {
+            return;
+        };
+        let Some(room @ PresenceRoom::Home(_)) = client.room_id else {
+            return;
+        };
+        if raw != client.wire_address(room) {
+            return;
+        }
+        room
+    } else {
+        let Some(room) = PresenceRoom::parse(&raw) else {
+            return;
+        };
+        room
+    };
     let Some(left_room) = state.clear_room(&id, room_id, claim_id).await else {
         return;
     };
@@ -1887,7 +1963,12 @@ fn supersede_duplicate_presence(
         .collect()
 }
 
-async fn evict_superseded_presences(io: &SocketIo, room_id: PresenceRoom, superseded: Vec<String>) {
+async fn evict_superseded_presences(
+    io: &SocketIo,
+    state: &ClientsState,
+    room_id: PresenceRoom,
+    superseded: Vec<String>,
+) {
     if superseded.is_empty() {
         return;
     }
@@ -1899,7 +1980,13 @@ async fn evict_superseded_presences(io: &SocketIo, room_id: PresenceRoom, supers
                 let _ = socket.emit(
                     "presence superseded",
                     &PresenceSupersededBroadcast {
-                        room_id: room_id.to_string(),
+                        room_id: state
+                            .inner
+                            .read()
+                            .await
+                            .get(id)
+                            .map(|c| c.wire_address(room_id))
+                            .unwrap_or_else(|| room_id.to_string()),
                     },
                 );
                 leave_space_channels(&socket, room_id);

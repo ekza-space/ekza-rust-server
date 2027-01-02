@@ -20,12 +20,17 @@ async function listen(server) {
 }
 
 export async function startFixture(origin = 'http://127.0.0.1:7117') {
-  const players = ['Alice', 'Bob'].map((username, index) => ({
-    account: { username, id: `00000000-0000-4000-8000-00000000000${index + 1}` },
+  const players = ['Alice', 'Bob', 'Carlos', 'Eve'].map((username, index) => ({
+    account: {
+      username, id: `00000000-0000-4000-8000-00000000000${index + 1}`,
+      handle: username.toLowerCase(), displayName: username,
+      tag: String(10000001 + index), listed: username !== 'Eve',
+    },
     token: `local-space-test-only-${username}-${'x'.repeat(32)}`,
     unavailable: false,
     revoked: false,
   }));
+  const identity = ({ handle, displayName, tag }) => ({ handle, displayName, tag });
   let registry, configKey;
   const mock = createServer(async (req, res) => {
     const reply = (value, status = 200) => {
@@ -60,6 +65,27 @@ export async function startFixture(origin = 'http://127.0.0.1:7117') {
     switch (path) {
       case '/v1/account/session': return reply({ projectId, expiresAt, account });
       case '/v1/account/library': return reply({ account, projectId, schema: 'ekza.account.library.v1', items: [] });
+      case '/v1/account/space/players':
+      case '/v1/account/space/identity': {
+        let raw = '';
+        for await (const chunk of req) raw += chunk;
+        const body = JSON.parse(raw);
+        if (body.accountId !== account.id) return reply({}, 403);
+        if (path.endsWith('/identity')) {
+          const handle = body.handle.trim().replace(/^@/, '').toLowerCase();
+          if (players.some(p => p !== player && p.account.handle === handle)) return reply({}, 409);
+          Object.assign(account, { displayName: body.displayName.trim(), handle, listed: body.listed });
+          return reply({ ...identity(account), listed: account.listed });
+        }
+        const query = body.query.trim().toLowerCase();
+        const items = players.map(p => p.account).filter(a => {
+          if (!a.listed || !query) return false;
+          if (query.startsWith('#')) return a.tag === query.slice(1);
+          if (query.startsWith('@')) return query.length > 1 && a.handle.startsWith(query.slice(1));
+          return a.displayName.toLowerCase().startsWith(query) || a.handle.startsWith(query) || a.tag === query;
+        }).map(identity);
+        return reply({ items });
+      }
       case '/v1/account/space/wardrobe': return reply({ avatar: null });
       case '/v1/account/space/props': return reply({ accountId: account.id, items: [] });
       default: return reply({}, 404);

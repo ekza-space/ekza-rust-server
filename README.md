@@ -407,3 +407,39 @@ to disable both routes. Rotate the key by replacing the file and restarting.
   A restart clears the current live set. Returning tabs start new sessions.
   Check the report's storage flag for write errors. A bounded queue and rate
   limits shed excess traffic without blocking game handlers.
+
+### Friends and island visits
+
+The existing Ekza directory returns opted-in public identities for a name,
+`@handle` or `#number`. A signed-in player can also send a request from a
+verified profile in their current room. Use the stable eight-digit tag to
+address a request, never the editable display name. The server verifies the
+socket owner and binds the tag to the Registry account.
+
+Send `friends request` with the signed-in player's `accountId` and an operation.
+
+| Operation | Additional fields | Result |
+| --- | --- | --- |
+| `list` | None | Friends, received and sent requests, privacy settings |
+| `request`, `cancel`, `accept`, `decline`, `remove` | `tag` | Updated list after a permitted transition |
+| `settings` | `online`, `visits` (both booleans) | Updated list and settings |
+| `visit` | `tag` | `{visit}` for a confirmed friend who allows visitors |
+
+Only the recipient can accept. Pending and search results never receive global
+online presence or home addresses. Accepted friends see a single online flag
+across devices. Both sharing settings start enabled for friends. Hiding status
+does not hide an avatar from people already in the same room. The service
+limits each account to 128 friends and 40 outstanding requests per direction.
+A `friends changed` event asks connected clients to refresh their own list.
+Clients refresh visible lists every ten seconds and do not persist a social graph.
+
+Use the authenticated room claim `1/visit/<visit>` and the read-only
+`home request` payload `{op:"open",invite:visit}`. The server verifies access
+on entry and reads. It can initialize the owner's island on the first permitted
+visit. Removing a friend or closing visits ends those live visits. The separate
+guest invite never travels to the friend through this protocol. Anyone who
+already has a guest link can still use it independently.
+
+The additive tables `friend_profiles`, `friend_links` and `home_channels`
+use the same private SQLite file and backup procedure as My Space. After a
+debug build, run `node e2e/friends.mjs` for a loopback-only simulation.

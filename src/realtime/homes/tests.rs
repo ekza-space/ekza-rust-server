@@ -53,7 +53,9 @@ async fn one_home_per_account_persists_both_edits_and_rejects_stale_tabs() {
     assert_eq!(created, json!({"invite":code}));
     assert_ne!(created, first.run(|db| mine(db, "bob")).await.unwrap());
     let id = parse_invite(&code).unwrap();
-    assert!(first.exists(id).await.unwrap());
+    let channel = first.guest_channel(id).await.unwrap().unwrap();
+    assert_ne!(channel, id);
+    assert_eq!(first.guest_channel(channel).await.unwrap(), None);
     let layout = json!([{"prop":"cloud-sofa","x":0,"z":1,"turn":7}]);
     let art = json!([{"color":11,"width":2,"points":[[0,0],[960,540]]}]);
     let furnish = packet(json!({"op":"furnish","invite":code,"revision":0,"layout":layout}));
@@ -81,6 +83,7 @@ async fn one_home_per_account_persists_both_edits_and_rejects_stale_tabs() {
     drop(second);
 
     let reopened = Homes::open(root).unwrap();
+    assert_eq!(reopened.guest_channel(id).await.unwrap(), Some(channel));
     assert_eq!(created, reopened.run(|db| mine(db, "alice")).await.unwrap());
     let open = packet(json!({"op":"open","invite":code}));
     let (view, changed) = reopened.run(move |db| apply(db, None, open)).await.unwrap();
@@ -165,7 +168,16 @@ async fn guest_visits_need_exact_membership_and_restricted_servers_deny_homes() 
         Err("login_required")
     );
     assert_eq!(execute(&state, "visitor", open()).await, Err("wrong_room"));
-    state.set_room("visitor", room, None, None).await.unwrap();
+    state
+        .set_room(
+            "visitor",
+            room,
+            parse_invite(invite.as_str().unwrap()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
     assert_eq!(
         execute(&state, "visitor", open()).await.unwrap().0["room"]["mine"],
         false
@@ -176,7 +188,7 @@ async fn guest_visits_need_exact_membership_and_restricted_servers_deny_homes() 
         Err("not_owner")
     );
     state
-        .set_room("visitor", PresenceRoom::Planet(1), None, None)
+        .set_room("visitor", PresenceRoom::Planet(1), None, None, None)
         .await
         .unwrap();
     assert_eq!(execute(&state, "visitor", open()).await, Err("wrong_room"));
@@ -230,7 +242,16 @@ async fn registry_revalidates_both_discovery_and_edits() {
         .parse_presence_room(&format!("1/home/{}", invite.as_str().unwrap()))
         .await
         .unwrap();
-    state.set_room("alice", room, None, None).await.unwrap();
+    state
+        .set_room(
+            "alice",
+            room,
+            parse_invite(invite.as_str().unwrap()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
     let save = |base: u64| {
         Some(packet(
             json!({"op":"furnish","invite":invite,"revision":base,"layout":[]}),
@@ -255,4 +276,94 @@ async fn registry_revalidates_both_discovery_and_edits() {
         Err("login_required")
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn visits_share_the_roster_but_never_the_bearer_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = setup(&dir).await;
+    let (invite,channel) = state.homes.as_ref().unwrap().run(|db| {
+        assert_eq!(channel_for(db,"alice").unwrap(),None);
+        let invite = mine(db,"alice")?["invite"].as_str().unwrap().to_owned();
+        let channel = channel_for(db,"alice").unwrap().unwrap();
+        db.execute_batch(
+            "INSERT INTO friend_profiles(tag,account,handle,display_name) VALUES
+              ('10000001','alice','alice','Alice'),('10000002','bob','bob','Bob');
+             INSERT INTO friend_links(lo,hi,sender,accepted) VALUES('10000001','10000002','10000001',1);"
+        ).unwrap();
+        Ok((invite,channel))
+    }).await.unwrap();
+    let guest_route = format!("1/home/{invite}");
+    let friend_route = format!("1/visit/{channel}");
+    let room = state.parse_presence_room(&guest_route).await.unwrap();
+    let channel_id = parse_invite(&channel).unwrap();
+    assert_eq!(room, PresenceRoom::Home(channel_id));
+    assert_eq!(
+        state
+            .parse_presence_room(&format!("1/home/{channel}"))
+            .await,
+        Err(RoomErrorCode::InvalidRoom)
+    );
+    assert!(verify_visitor(&state, "visitor", &channel).await.is_err());
+    let actor = ("bob".to_owned(), "token".to_owned());
+    {
+        let mut clients = state.inner.write().await;
+        let client = clients.get_mut("visitor").unwrap();
+        client.ekza.session = Some(json!({"account":{"id":actor.0}}));
+        client.ekza.token = Some(actor.1.clone());
+    }
+    admit_visitor(&state, "visitor", channel_id, actor.clone())
+        .await
+        .unwrap();
+    state
+        .set_room("alice", room, parse_invite(&invite), None, None)
+        .await
+        .unwrap();
+    state
+        .set_room("visitor", room, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(state.snapshot_room(room).await.len(), 2);
+    {
+        let clients = state.inner.read().await;
+        assert_eq!(clients["alice"].wire_address(room), guest_route);
+        assert_eq!(clients["visitor"].wire_address(room), friend_route);
+    }
+    let paint = || {
+        Some(packet(
+            json!({"op":"paint","invite":channel,"revision":0,"strokes":[]}),
+        ))
+    };
+    assert_eq!(execute(&state, "visitor", paint()).await, Err("not_owner"));
+    let guest_read = Some(packet(json!({"op":"open","invite":invite})));
+    assert_eq!(
+        execute(&state, "visitor", guest_read).await,
+        Err("wrong_room")
+    );
+    state
+        .homes
+        .as_ref()
+        .unwrap()
+        .run(move |db| {
+            assert!(authorized_home(db, "bob", channel_id)?.is_some());
+            assert_eq!(authorized_home(db, "carol", channel_id)?, None);
+            db.execute(
+                "UPDATE friend_profiles SET allow_visits=0 WHERE account='alice'",
+                [],
+            )
+            .unwrap();
+            assert_eq!(authorized_home(db, "bob", channel_id)?, None);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (_, io) = SocketIo::new_layer();
+    io.ns("/", |_socket: SocketRef| async {});
+    refresh_visits(&state, &io).await;
+    assert_eq!(state.room_of("visitor").await, None);
+    assert_eq!(state.room_of("alice").await, Some(room));
+    assert_eq!(
+        admit_visitor(&state, "visitor", channel_id, actor).await,
+        Err(RoomErrorCode::InvalidRoom)
+    );
 }

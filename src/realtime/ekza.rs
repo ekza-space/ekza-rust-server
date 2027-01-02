@@ -71,7 +71,12 @@ impl Registry {
             cache: Arc::new(Mutex::new(None)),
         }
     }
-    async fn request(&self, path: &str, body: Option<Value>, token: Option<&str>) -> Result<Value> {
+    pub(super) async fn request(
+        &self,
+        path: &str,
+        body: Option<Value>,
+        token: Option<&str>,
+    ) -> Result<Value> {
         if self.base.is_empty() {
             return Err(Failure(
                 503,
@@ -575,9 +580,10 @@ async fn execute(state: &ClientsState, io: &SocketIo, id: &str, req: Request) ->
             Ok(session) => {
                 let mut clients = state.inner.write().await;
                 let rec = clients.get_mut(id).ok_or(Failure(410, "Disconnected."))?;
-                if rec.ekza.session.as_ref().map(|s| &s["account"]["id"])
-                    != Some(&session["account"]["id"])
-                {
+                let changed = rec.ekza.session.as_ref().map(|s| &s["account"]["id"])
+                    != Some(&session["account"]["id"]);
+                let switching = changed && rec.ekza.session.is_some();
+                if changed {
                     rec.ekza.avatar = None;
                     if !guest::bundled(&rec.info.avatar) {
                         rec.info.avatar = guest::DEFAULT.into();
@@ -587,11 +593,15 @@ async fn execute(state: &ClientsState, io: &SocketIo, id: &str, req: Request) ->
                 rec.info.nickname = truncate(display_name(&session["account"]), MAX_NICKNAME_LEN);
                 rec.ekza.token = Some(token);
                 rec.ekza.session = Some(session.clone());
+                drop(clients);
+                if switching {
+                    super::homes::refresh_visits(state, io).await;
+                }
                 Ok(session)
             }
             Err(err) => {
                 if err.0 == 401 || err.0 == 403 {
-                    clear_account(state, id).await;
+                    clear_account(state, io, id).await;
                 }
                 Err(err)
             }
@@ -607,7 +617,7 @@ async fn execute(state: &ClientsState, io: &SocketIo, id: &str, req: Request) ->
             // Session permission and revocation are checked independently of catalogue availability.
             if let Err(err) = registry.session(&token).await {
                 if err.0 == 401 || err.0 == 403 {
-                    clear_account(state, id).await;
+                    clear_account(state, io, id).await;
                 }
                 return Err(err);
             }
@@ -634,7 +644,7 @@ async fn execute(state: &ClientsState, io: &SocketIo, id: &str, req: Request) ->
             Ok(json!({}))
         }
         Request::Logout => {
-            clear_account(state, id).await;
+            clear_account(state, io, id).await;
             Ok(json!({}))
         }
         Request::Equip {
@@ -675,7 +685,7 @@ async fn execute(state: &ClientsState, io: &SocketIo, id: &str, req: Request) ->
         }
     }
 }
-async fn clear_account(state: &ClientsState, id: &str) {
+async fn clear_account(state: &ClientsState, io: &SocketIo, id: &str) {
     if let Some(rec) = state.inner.write().await.get_mut(id) {
         rec.ekza.token = None;
         rec.ekza.session = None;
@@ -685,6 +695,7 @@ async fn clear_account(state: &ClientsState, id: &str) {
         rec.info.avatar = guest::DEFAULT.into();
         rec.info.avatar_height_scale = None;
     }
+    super::homes::refresh_visits(state, io).await;
 }
 async fn broadcast(io: &SocketIo, state: &ClientsState, id: &str) {
     let value = state
@@ -751,7 +762,7 @@ async fn refresh_client(
     if let Some(token) = token {
         if let Err(err) = state.registry.session(&token).await {
             if err.0 == 401 || err.0 == 403 {
-                clear_account(state, &id).await;
+                clear_account(state, io, &id).await;
                 revoked = Some("account");
             }
         }

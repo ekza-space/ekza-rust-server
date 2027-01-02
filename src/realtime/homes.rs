@@ -1,9 +1,9 @@
 //! One permanent home per Registry account. The invite is a bearer capability
 //! for visits only. Neither an account ID nor an edit key travels in a packet.
 use super::{
-    now_millis,
+    emit_room_error, friends, leave_space_channels, now_millis,
     planets::{valid_art, valid_layout, Placement, Stroke},
-    props, space_room_name, ClientRecord, ClientsState, PresenceRoom,
+    props, space_room_name, ClientRecord, ClientsState, PresenceRoom, RoomErrorCode, Sid, SocketIo,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
@@ -65,7 +65,12 @@ impl Request {
 }
 
 #[derive(Clone)]
-pub(super) struct Homes(Arc<Mutex<Connection>>);
+pub(super) struct Homes {
+    db: Arc<Mutex<Connection>>,
+    // Order friend admission against eviction without blocking movement or
+    // unrelated room changes while waiting for the local permission store.
+    pub(super) visits: Arc<tokio::sync::Mutex<()>>,
+}
 
 impl Homes {
     pub(super) fn open(root: &str) -> rusqlite::Result<Self> {
@@ -79,16 +84,24 @@ impl Homes {
                 revision INTEGER NOT NULL DEFAULT 0 CHECK(revision >= 0 AND revision < 9007199254740992),
                 layout TEXT NOT NULL DEFAULT '[]',
                 strokes TEXT NOT NULL DEFAULT '[]'
+             );
+             CREATE TABLE IF NOT EXISTS home_channels(
+                owner TEXT PRIMARY KEY NOT NULL REFERENCES homes(owner),
+                channel TEXT NOT NULL UNIQUE
              );"
         )?;
-        Ok(Self(Arc::new(Mutex::new(db))))
+        friends::schema(&db)?;
+        Ok(Self {
+            db: Arc::new(Mutex::new(db)),
+            visits: Default::default(),
+        })
     }
 
-    async fn run<T: Send + 'static>(
+    pub(super) async fn run<T: Send + 'static>(
         &self,
         job: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let db = self.0.clone();
+        let db = self.db.clone();
         tokio::task::spawn_blocking(move || {
             let mut connection = db.lock().map_err(|_| "storage")?;
             job(&mut connection)
@@ -97,25 +110,200 @@ impl Homes {
         .map_err(|_| "storage")?
     }
 
-    pub(super) async fn exists(&self, id: u128) -> Result<bool> {
+    pub(super) async fn guest_channel(&self, invite: u128) -> Result<Option<u128>> {
         self.run(move |db| {
-            db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM homes WHERE invite=?1)",
-                [format!("{id:032x}")],
-                |row| row.get(0),
-            )
-            .map_err(|_| "storage")
+            let owner: Option<String> = db
+                .query_row(
+                    "SELECT owner FROM homes WHERE invite=?1",
+                    [format!("{invite:032x}")],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| "storage")?;
+            let Some(owner) = owner else { return Ok(None) };
+            let channel = channel_for(db, &owner).map_err(|_| "storage")?;
+            Ok(channel.as_deref().and_then(parse_invite))
         })
         .await
     }
 }
 
-fn mine(db: &Connection, owner: &str) -> Result<Value> {
+// Existing homes keep their guest links. Allocate the shared roster key
+// lazily on the first guest or friend resolution, including pre-upgrade homes.
+pub(super) fn channel_for(db: &Connection, owner: &str) -> rusqlite::Result<Option<String>> {
+    db.execute(
+        "INSERT INTO home_channels(owner,channel)
+         SELECT owner,?2 FROM homes WHERE owner=?1
+         ON CONFLICT(owner) DO NOTHING",
+        params![owner, new_invite()],
+    )?;
+    db.query_row(
+        "SELECT channel FROM home_channels WHERE owner=?1",
+        [owner],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+fn authorized_home(db: &Connection, actor: &str, channel: u128) -> Result<Option<String>> {
+    let home: Option<(String, String)> = db
+        .query_row(
+            "SELECT h.owner,h.invite FROM homes h JOIN home_channels c ON c.owner=h.owner
+         WHERE c.channel=?1",
+            [format!("{channel:032x}")],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| "storage")?;
+    let Some((owner, invite)) = home else {
+        return Ok(None);
+    };
+    Ok(friends::may_visit(db, actor, &owner)
+        .map_err(|_| "storage")?
+        .then_some(invite))
+}
+
+pub(super) async fn verify_visitor(
+    state: &ClientsState,
+    socket: &str,
+    code: &str,
+) -> std::result::Result<(u128, (String, String)), RoomErrorCode> {
+    let channel = parse_invite(code).ok_or(RoomErrorCode::InvalidRoom)?;
+    if state.guest_rooms.is_some() || state.homes.is_none() {
+        return Err(RoomErrorCode::InvalidRoom);
+    }
+    let actor = state
+        .inner
+        .read()
+        .await
+        .get(socket)
+        .and_then(identity)
+        .map(|(id, token)| (id.to_owned(), token.to_owned()))
+        .ok_or(RoomErrorCode::InvalidRoom)?;
+    let session = state
+        .registry
+        .session(&actor.1)
+        .await
+        .map_err(|_| RoomErrorCode::InvalidRoom)?;
+    if session["account"]["id"].as_str() != Some(actor.0.as_str()) {
+        return Err(RoomErrorCode::InvalidRoom);
+    }
+    Ok((channel, actor))
+}
+
+// Caller serializes final admission with eviction after a relationship change.
+pub(super) async fn admit_visitor(
+    state: &ClientsState,
+    socket: &str,
+    channel: u128,
+    actor: (String, String),
+) -> std::result::Result<(), RoomErrorCode> {
+    let homes = state.homes.as_ref().ok_or(RoomErrorCode::InvalidRoom)?;
+    let visitor = actor.0.clone();
+    let allowed = homes
+        .run(move |db| Ok(authorized_home(db, &visitor, channel)?.is_some()))
+        .await
+        .map_err(|_| RoomErrorCode::StorageFailed)?;
+    if !allowed
+        || state.inner.read().await.get(socket).and_then(identity)
+            != Some((actor.0.as_str(), actor.1.as_str()))
+    {
+        return Err(RoomErrorCode::InvalidRoom);
+    }
+    Ok(())
+}
+
+// Revoke live aliases on unfriend, disabled visits or lost account identity.
+// Guest-link admission remains independent. If the permission store is
+// temporarily unavailable a new successful claim is required.
+pub(super) async fn refresh_visits(state: &ClientsState, io: &SocketIo) {
+    let Some(homes) = &state.homes else { return };
+    let _visits = homes.visits.lock().await;
+    let active: Vec<_> = state
+        .inner
+        .read()
+        .await
+        .iter()
+        .filter_map(|(id, client)| {
+            let PresenceRoom::Home(channel) = client.room_id? else {
+                return None;
+            };
+            if client.home_invite.is_some() {
+                return None;
+            }
+            Some((
+                id.clone(),
+                channel,
+                identity(client).map(|(account, _)| account.to_owned()),
+            ))
+        })
+        .collect();
+    if active.is_empty() {
+        return;
+    }
+    let visits = active.clone();
+    let allowed = homes
+        .run(move |db| {
+            let mut allowed = std::collections::HashSet::new();
+            for (socket, channel, visitor) in visits {
+                if let Some(actor) = visitor {
+                    if authorized_home(db, &actor, channel)?.is_some() {
+                        allowed.insert(socket);
+                    }
+                }
+            }
+            Ok(allowed)
+        })
+        .await
+        .unwrap_or_default();
+    if allowed.len() == active.len() {
+        return;
+    }
+    let _transition = state.presence_transition.write().await;
+    for (socket, channel, _) in active {
+        // During the permission check this socket may have left or rejoined
+        // the same roster via an independent guest link.
+        if allowed.contains(&socket)
+            || !state.inner.read().await.get(&socket).is_some_and(|c| {
+                c.room_id == Some(PresenceRoom::Home(channel)) && c.home_invite.is_none()
+            })
+        {
+            continue;
+        }
+        let Some(room) = state.take_current_room(&socket).await else {
+            continue;
+        };
+        if let Some(s) = socket
+            .parse::<Sid>()
+            .ok()
+            .and_then(|sid| io.get_socket(sid))
+        {
+            leave_space_channels(&s, room);
+            emit_room_error(
+                &s,
+                format!("1/visit/{channel:032x}"),
+                RoomErrorCode::InvalidRoom,
+                None,
+            );
+        }
+        let _ = io
+            .within(space_room_name(room))
+            .emit("delete", &socket)
+            .await;
+    }
+}
+
+pub(super) fn ensure_home(db: &Connection, owner: &str) -> Result<()> {
     db.execute(
         "INSERT INTO homes(owner, invite) VALUES (?1, ?2) ON CONFLICT(owner) DO NOTHING",
         params![owner, new_invite()],
     )
     .map_err(|_| "storage")?;
+    Ok(())
+}
+
+fn mine(db: &Connection, owner: &str) -> Result<Value> {
+    ensure_home(db, owner)?;
     let invite: String = db
         .query_row("SELECT invite FROM homes WHERE owner=?1", [owner], |row| {
             row.get(0)
@@ -233,7 +421,7 @@ async fn execute(
     socket: &str,
     input: Option<Request>,
 ) -> Result<(Value, Option<u128>)> {
-    let (actor, membership, claim) = {
+    let (actor, membership, guest_invite, claim) = {
         let mut clients = state.inner.write().await;
         let client = clients.get_mut(socket).ok_or("wrong_room")?;
         if !client.home_limits.try_take() {
@@ -242,16 +430,29 @@ async fn execute(
         (
             identity(client).map(|(id, token)| (id.to_owned(), token.to_owned())),
             client.room_id,
+            client.home_invite,
             client.latest_claim_id,
         )
     };
     let request = input.ok_or("invalid_request")?;
-    let target = request.target()?.map(PresenceRoom::Home);
-    if target.is_some() && membership != target {
-        return Err("wrong_room");
+    let target = request.target()?;
+    let mut visit = None;
+    if let Some(address) = target {
+        let Some(PresenceRoom::Home(channel)) = membership else {
+            return Err("wrong_room");
+        };
+        if guest_invite.unwrap_or(channel) != address {
+            return Err("wrong_room");
+        }
+        if guest_invite.is_none() {
+            if !matches!(request, Request::Open { .. }) {
+                return Err("not_owner");
+            }
+            visit = Some(channel);
+        }
     }
     let homes = state.homes.as_ref().ok_or("storage")?;
-    if !matches!(request, Request::Open { .. }) {
+    if visit.is_some() || !matches!(request, Request::Open { .. }) {
         let (account, token) = actor.as_ref().ok_or(if target.is_none() {
             "login_required"
         } else {
@@ -294,7 +495,11 @@ async fn execute(
         .run(move |db| {
             let current = clients.blocking_read();
             let client = current.get(&socket).ok_or("wrong_room")?;
-            if target.is_some() && (client.room_id != target || client.latest_claim_id != claim) {
+            if target.is_some()
+                && (client.room_id != membership
+                    || client.home_invite != guest_invite
+                    || client.latest_claim_id != claim)
+            {
                 return Err("wrong_room");
             }
             if identity(client)
@@ -305,13 +510,26 @@ async fn execute(
                 return Err("login_required");
             }
             drop(current);
-            apply(db, actor.as_ref().map(|(id, _)| id.as_str()), request)
+            let actor = actor.as_ref().map(|(id, _)| id.as_str());
+            if let Some(channel) = visit {
+                let invite = authorized_home(db, actor.ok_or("login_required")?, channel)?
+                    .ok_or("invalid_home")?;
+                // Never give editing rights through a friend alias.
+                return apply(db, None, Request::Open { invite });
+            }
+            let (response, changed) = apply(db, actor, request)?;
+            let changed = changed.and_then(|_| match membership {
+                Some(PresenceRoom::Home(channel)) => Some(channel),
+                _ => None,
+            });
+            Ok((response, changed))
         })
         .await
 }
 
 pub(super) async fn handle(
     s: SocketRef,
+    io: SocketIo,
     state: State<ClientsState>,
     ack: AckSender,
     TryData(input): TryData<Request>,
@@ -319,11 +537,20 @@ pub(super) async fn handle(
     match execute(&state, &s.id.to_string(), input.ok()).await {
         Ok((response, changed)) => {
             let _ = ack.send(&response);
-            if let Some(id) = changed {
-                let _ = s
-                    .to(space_room_name(PresenceRoom::Home(id)))
-                    .emit("home changed", &format!("{id:032x}"))
-                    .await;
+            if let Some(channel) = changed {
+                let _transition = state.presence_transition.read().await;
+                let sender = s.id.to_string();
+                let clients = state.inner.read().await;
+                for (id, client) in clients.iter() {
+                    if id == &sender || client.room_id != Some(PresenceRoom::Home(channel)) {
+                        continue;
+                    }
+                    if let Some(socket) = id.parse::<Sid>().ok().and_then(|sid| io.get_socket(sid))
+                    {
+                        let address = client.home_invite.unwrap_or(channel);
+                        let _ = socket.emit("home changed", &format!("{address:032x}"));
+                    }
+                }
             }
         }
         Err(error) => {
